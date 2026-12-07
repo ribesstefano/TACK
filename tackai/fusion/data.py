@@ -195,6 +195,53 @@ def _file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def prepare_measurements(raw: pd.DataFrame, policy: str = "exact") -> pd.DataFrame:
+    """Prepare source endpoints for point-target training without inventing measurements.
+
+    ``exact`` masks inequalities, approximate values, nondegenerate ranges and
+    physically invalid values. Endpoints measured at different recorded times
+    become separate rows, so activity cannot combine them into a false positive.
+    If just one endpoint has a time, the other gets a separate unknown-time row.
+    Two missing times retain the encoder's documented default-time convention.
+    ``legacy`` preserves the source for reproducing historical point-label runs.
+
+    Input rows and metadata are copied. ``attrs['measurement_quality']`` records
+    counts before SMILES/context filtering. No deduplication or label imputation
+    is performed; an unspecified operator is treated as a point measurement.
+    """
+    if policy not in ("exact", "legacy"):
+        raise ValueError(f"Unknown measurement policy {policy!r}")
+    out = raw.copy()
+    if policy == "legacy":
+        return out
+    quality = {"policy": policy, "input_rows": len(raw)}
+    for endpoint in ("DC50", "Dmax"):
+        value = pd.to_numeric(out[endpoint], errors="coerce")
+        exact = np.isfinite(value)
+        if endpoint + "_operator" in out:
+            operator = out[endpoint + "_operator"].fillna("").astype(str).str.strip()
+            exact &= operator.isin(("", "=", "=="))
+        for suffix in ("_Range_Min", "_Range_Max"):
+            if endpoint + suffix in out:
+                bound = pd.to_numeric(out[endpoint + suffix], errors="coerce")
+                exact &= bound.isna() | bound.eq(value)
+        exact &= value.gt(0) if endpoint == "DC50" else value.between(0, 100)
+        quality[endpoint + "_masked"] = int((value.notna() & ~exact).sum())
+        out[endpoint] = value.where(exact)
+        out[endpoint + "_h"] = pd.to_numeric(out[endpoint + "_h"], errors="coerce").where(exact)
+    paired = out.DC50.notna() & out.Dmax.notna()
+    both_unknown = out.DC50_h.isna() & out.Dmax_h.isna()
+    split = paired & ~both_unknown & ~out.DC50_h.eq(out.Dmax_h)
+    potency, degradation = out.loc[split].copy(), out.loc[split].copy()
+    potency[["Dmax", "Dmax_h"]] = np.nan
+    degradation[["DC50", "DC50_h"]] = np.nan
+    out = pd.concat([out.loc[~split], potency, degradation], ignore_index=True)
+    out = out.loc[out.DC50.notna() | out.Dmax.notna()].reset_index(drop=True)
+    quality.update(split_time_rows=int(split.sum()), output_rows=len(out))
+    out.attrs = {**raw.attrs, "measurement_quality": quality}
+    return out
+
+
 def _harmonise_source(raw: pd.DataFrame, label: str) -> pd.DataFrame:
     """Harmonise one curated table into the row-per-measurement columns of `build_table`.
 

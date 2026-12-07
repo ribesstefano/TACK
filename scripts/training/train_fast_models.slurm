@@ -17,7 +17,7 @@
 #     --dataset-revision DATA_SHA --context-revision CONTEXT_SHA
 # Repeat for pdc50/activity. Additional CLI arguments override these defaults.
 # Warm the HF cache on a networked node first (REPRODUCING.md).
-# The default is one 5-fold repeat, 20 trials/fold, grouped inner CV with
+# The default is one 5-fold repeat, one baseline trial/fold, grouped inner CV with
 # early stopping, uniform averaging, and local ensemble export. PUSH_TO_HUB
 # optionally publishes private task subfolders. OUTPUT_DIR selects a fresh run.
 
@@ -65,8 +65,8 @@ apptainer exec "${GPU_FLAGS[@]}" $(bash apptainer/bind_live_repo.sh) --pwd /opt/
     python scripts/training/train_fast_models.py \
         --tasks "${TASKS[@]}" \
         --output-dir "${OUTPUT_DIR:-outputs/fast_models/${TASK}}" \
-        --fp-size "${FP_SIZE:-2024}" \
-        --fp-radius "${FP_RADIUS:-8}" \
+        --fp-size "${FP_SIZE:-512}" \
+        --fp-radius "${FP_RADIUS:-2}" \
         --featurize-workers "${FEATURIZE_WORKERS:-8}" \
         --test-frac "${TEST_FRAC:-0.1}" \
         --butina-cutoff "${BUTINA_CUTOFF:-0.65}" \
@@ -74,6 +74,6 @@ apptainer exec "${GPU_FLAGS[@]}" $(bash apptainer/bind_live_repo.sh) --pwd /opt/
         --calibration-frac "${CALIBRATION_FRAC:-0.1}" \
         --n-repeats "${N_REPEATS:-1}" \
         --n-folds "${N_FOLDS:-5}" \
-        --n-trials "${N_TRIALS:-20}" \
+        --n-trials "${N_TRIALS:-1}" \
         ${PUSH_TO_HUB:+--push-to-hub "${PUSH_TO_HUB}"} \
         "$@"

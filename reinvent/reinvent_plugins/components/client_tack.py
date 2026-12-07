@@ -36,11 +36,12 @@ class TackClient:
 
     Args:
         url: Base URL of the server.
-        context: Experimental context to send with every request (keys ``poi_seq``,
+        context: Experimental context to send with every request (keys ``poi``,
             ``e3_seq``, ``cell_id``, ``assay``, ``assay_time``). Omit when the server was
             started with ``--context``, which is the usual arrangement.
-        task: Which task's predictions to read — ``"dmax"``, ``"pdc50"`` or
-            ``"activity"``. The server returns every task it loaded in one response, so
+        task: Which task's predictions to read — ``"dmax"``, ``"pdc50"``,
+            ``"activity"``, ``"dmax_bin"`` or ``"pdc50_bin"``. The server returns
+            every task it loaded in one response, so
             this selects rather than requests.
         key: Which of that task's output keys to read, e.g. ``"mean"``/``"std"`` for a
             regression task or ``"proba"`` for ``activity``. ``None`` takes the natural
@@ -141,9 +142,10 @@ class TackClient:
 
         Args:
             response: Decoded body from :meth:`predict`.
-            task: Task to read: ``"dmax"``, ``"pdc50"`` or ``"activity"``.
-            key: Output key within that task. ``None`` takes the task's point prediction
-                (``mean``, or ``proba`` for a classification task).
+            task: Task to read, e.g. ``"dmax"``, ``"pdc50"``, ``"activity"``,
+                ``"dmax_bin"`` or ``"pdc50_bin"``.
+            key: Output key within that task. ``None`` takes ``calibrated``, the
+                point prediction, which every task carries.
 
         Returns:
             The chosen list of values, one per molecule.
@@ -161,7 +163,11 @@ class TackClient:
             )
         task_out = predictions[task]
         if key is None:
-            key = "mean" if "mean" in task_out else "proba"
+            # Every task returns the same keys now that one TACKPredictor pools the
+            # same member statistics whatever the task type, so there is no longer a
+            # regression/classification branch here. `calibrated` is the point
+            # prediction; it equals `raw` when no calibration map is stored.
+            key = "calibrated" if "calibrated" in task_out else "raw"
         if key not in task_out:
             raise TackServerError(
                 f"Task {task!r} has no output key {key!r}; it returns {sorted(task_out)}."

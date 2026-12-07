@@ -56,7 +56,7 @@ model.predict(X)  # {'mean': ..., 'std': ..., 'std_noise': ..., 'std_disagreemen
 |---|---|---|---|
 | Max degradation | `dmax` | `mean` ∈ [0, 1] | Dmax as a fraction |
 | Potency | `pdc50` | `mean` | −log₁₀(DC50 / M); 9.0 = 1 nM |
-| Activity | `activity` | `proba` ∈ [0, 1] | P(Dmax > 80% and DC50 < 1 µM) |
+| Activity | `activity` | `proba` ∈ [0, 1] | P(Dmax > 80% and DC50 < 100 nM) |
 
 Every prediction carries its own error bar, split into model noise and ensemble disagreement.
 `FusionData.help()` and `XGBStackedEnsemble.help(show_extras=True)` describe the accepted
@@ -88,8 +88,9 @@ Please be aware of the following caveats when using the fast ensembles:
   closed; anything outside it falls back to *unknown* with a warning.
 - **Predicitng outside the training domain is risky.** The model was trained on a limited set of POIs, E3 ligases, cell lines and assays, and the training set is heavily biased towards AR, BRD4, VHL and CRBN. Predictions for other targets or contexts might be unreliable. To register a new sequence embedding, i.e., 640-d ESM-2 embedding, use: `context_encoder.encoder.register_sequence()`. 
 - **No check of PROTAC SMILES.** The model accepts any new PROTAC molecule, but does not check that the SMILES is a valid PROTAC-like structure. The training set is mostly bivalent molecules with a linker, but the model will happily "score" any small molecule resulting in a meaningless prediction.
-- **Thresholds are fixed.** `activity` means Dmax > 80% *and* pDC50 > 6, hard-coded in
-  `tackai.fusion.data`.
+- **Thresholds are fixed.** `activity` means Dmax > 80% *and* pDC50 > 7 (DC50 < 100 nM),
+  hard-coded as `DMAX_THR`/`PDC50_THR` in `tackai.fusion.data`. Ensembles trained against the
+  earlier 1 µM threshold must be retrained.
 - **One timepoint, no kinetics.** `assay_time` is the mean of the reported DC50/Dmax hours and
   defaults to 24 h when absent.
 - **Accuracy ceiling.** In 5×5 scaffold-grouped cross-validation the surrogate benchmark

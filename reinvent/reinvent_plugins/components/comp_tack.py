@@ -84,8 +84,9 @@ class TackDegradation:
     """Scores molecules with a TACK fusion ensemble served over HTTP.
 
     Every endpoint is served from **one** request per population. The server returns all
-    the tasks it loaded in a single response, so an objective reading `dmax`, `pdc50` and
-    `activity` — and any of their uncertainty keys — costs one round trip and one
+    the tasks it loaded in a single response, so an objective reading `dmax`, `pdc50`,
+    `activity`, `dmax_bin` and `pdc50_bin` — and any of their uncertainty keys — costs
+    one round trip and one
     featurisation, not one per endpoint. Adding an endpoint is then free at run time; it
     only selects a different slice of a response already in hand.
 
@@ -101,8 +102,10 @@ class TackDegradation:
         # that sets no params at all still describes one endpoint.
         n = max((len(getattr(params, f.name)) for f in fields(params)), default=0) or 1
         self.tasks = _per_endpoint(params.task, n, "dmax")
-        # None lets the client pick the task's own point prediction (`mean` or `proba`),
-        # so a config need not know whether the task is regression or classification.
+        # None lets the client pick `calibrated`, the point prediction every task
+        # carries, so a config need not know the task's type. Keys are uniform across
+        # tasks now, so pinning one no longer risks the old `activity`-has-no-`mean`
+        # failure -- but leaving it None is still the safer default.
         self.keys = _per_endpoint(params.key, n, None)
 
         url = _one_value(params.url, "url")
@@ -130,7 +133,7 @@ class TackDegradation:
         if missing:
             raise TackServerError(
                 f"{self.client.url} serves {sorted(served)}, so it cannot answer for "
-                f"{missing}. Restart it without --task, which loads all three tasks."
+                f"{missing}. Restart it without --task, which loads all five tasks."
             )
         for task, key in zip(self.tasks, self.keys):
             logger.info(

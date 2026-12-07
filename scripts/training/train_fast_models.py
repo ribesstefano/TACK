@@ -7,13 +7,16 @@ Context tables are read directly from the HF snapshot, without overwriting TACKA
 A common Butina test holdout is reserved first, then a scaffold-grouped calibration
 holdout per task. Nested scaffold CV tunes ordinary RMSE or average precision;
 early stopping replaces a separate search over tree counts by default. One repeat
-of five folds and twenty trials is the default. The test split never selects parameters.
+of five folds with one fixed baseline trial is the default. More trials opt into
+hyperparameter search. The test split never selects parameters.
 
 Every run exports ensembles/<task> locally, with model files, weights/calibration,
 the exact feature layout, context revision and activity thresholds in config.json.
 --push-to-hub optionally publishes those ensembles under task subfolders.
 Activity means DC50 < 100 nM AND Dmax > 80%; incomplete labels can establish
 inactivity but cannot establish activity. Old 1-uM activity runs must be retrained.
+Point-label preparation masks censoring/ranges and preserves endpoint-specific
+times; --measurement-policy legacy reproduces earlier measurement handling.
 
 Use a new --output-dir when the provenance changes. Existing model/params pairs
 are reused only when the recorded training and feature contracts agree.
@@ -59,8 +62,8 @@ from _dataset import REPO_ROOT, add_source_arguments, load_env, load_frames, sou
 load_env()
 
 from tackai.fusion.data import (DEFAULT_CONTEXT_REPO, DMAX_THR, PDC50_THR, FusionData,
-                                make_splits, scaffold_groups)
-from tackai.fusion.mol_encoder import DESCRIPTOR_NAMES, MolEncoder
+                                make_splits, prepare_measurements, scaffold_groups)
+from tackai.fusion.mol_encoder import DESCRIPTOR_NAMES, FP_RADIUS, FP_SIZE, MolEncoder
 from tackai.fusion.xgb_ensemble import XGBStackedEnsemble
 from tackai.training.splitting import DEFAULT_BUTINA_CUTOFF, butina_clusters
 
@@ -367,7 +370,9 @@ def check_provenance(path: Path, record: dict) -> None:
         # Earlier v2 runs always used molecule-only external-test exclusion.
         for item in (old, record):
             if "training" in item:
-                item["training"] = {"exclude_test_scaffolds": False, **item["training"]}
+                item["training"] = {"exclude_test_scaffolds": False,
+                                    "measurement_policy": "legacy",
+                                    "test_measurement_policy": "legacy", **item["training"]}
         # .get, because a directory written before a key existed is still resumable: a
         # missing key compares unequal only if the new run actually sets it differently.
         keys = ["context_fingerprint", "protein_space", "test_split", "fingerprint",
@@ -384,9 +389,15 @@ def check_provenance(path: Path, record: dict) -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Train fusion-surrogate XGBoost models with 5x5 CV and per-fold Optuna tuning.",
+        description="Train and export fast XGBoost ensembles with nested scaffold CV.",
     )
     add_source_arguments(parser)
+    parser.add_argument("--measurement-policy", choices=["exact", "legacy"], default="exact",
+                        help="Point-label preparation: exact masks censoring/ranges and separates "
+                             "endpoint-specific assay times; legacy reproduces historical runs.")
+    parser.add_argument("--test-measurement-policy", choices=["exact", "legacy"], default=None,
+                        help="External test preparation (default: same as --measurement-policy). "
+                             "Use legacy only to preserve an already-frozen historical benchmark.")
     parser.add_argument("--test-file", default=None,
                          help="Held-out test CSV for the reported test metrics and the overlap "
                               "exclusion. Without it the test set is carved out of the "
@@ -398,11 +409,12 @@ def parse_args() -> argparse.Namespace:
                          help="Tasks to train (default: all of activity, dmax, pdc50).")
     parser.add_argument("--protein-space", default="combined", choices=["per_block", "combined"],
                          help="Passed to ContextEncoder.")
-    parser.add_argument("--fp-size", type=int, default=2024,
-                        help="Morgan fingerprint length (default: 2024, the workspace convention). "
-                             "Chirality is always included; geometry is restored from ensemble metadata.")
-    parser.add_argument("--fp-radius", type=int, default=8,
-                        help="Morgan fingerprint radius (default: 8).")
+    parser.add_argument("--fp-size", type=int, default=FP_SIZE,
+                        help=f"Morgan fingerprint length (default: {FP_SIZE}, the library default "
+                             "in tackai.fusion.mol_encoder). Chirality is always included; "
+                             "geometry is restored from ensemble metadata, never from these defaults.")
+    parser.add_argument("--fp-radius", type=int, default=FP_RADIUS,
+                        help=f"Morgan fingerprint radius (default: {FP_RADIUS}).")
     parser.add_argument("--include-ipc", action=argparse.BooleanOptionalAction, default=False,
                         help="Include the numerically unstable Ipc/AvgIpc descriptors for legacy "
                              "reproduction (default: excluded from new training).")
@@ -412,7 +424,9 @@ def parse_args() -> argparse.Namespace:
                              "TACKAI_CACHE and keyed by the fingerprint settings.")
     parser.add_argument("--n-repeats", type=int, default=1, help="Outer CV repeats (default: 1).")
     parser.add_argument("--n-folds", type=int, default=5, help="Outer CV folds per repeat.")
-    parser.add_argument("--n-trials", type=int, default=20, help="Optuna trials per fold.")
+    parser.add_argument("--n-trials", type=int, default=1,
+                        help="Trials per fold: one fixed regularized baseline (default); "
+                             "larger values opt into hyperparameter search.")
     parser.add_argument("--ensemble-weighting", choices=["uniform", "stacked"], default="uniform",
                         help="Uniform averaging (default) or learned mixture weights.")
     parser.add_argument("--n-inner", type=int, default=3, help="Inner CV folds used inside the Optuna objective.")
@@ -471,6 +485,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--private", action=argparse.BooleanOptionalAction, default=True,
                         help="Create the --push-to-hub repo as private (default: on).")
     args = parser.parse_args()
+    if args.test_measurement_policy is None:
+        args.test_measurement_policy = args.measurement_policy
     if not 0.0 <= args.test_frac < 1.0:
         raise SystemExit(f"--test-frac must be in [0, 1), got {args.test_frac}")
     if not 0.0 <= args.calibration_frac < 1.0:
@@ -486,9 +502,6 @@ def main():
     args = parse_args()
     selected_descriptors = [name for name in DESCRIPTOR_NAMES
                             if args.include_ipc or name not in ("Ipc", "AvgIpc")]
-    if not os.environ.get("HF_TOKEN"):
-        logger.warning("HF_TOKEN is not set (looked in %s and the cwd); private Hub repos will fail.",
-                       REPO_ROOT / ".env")
     optuna.logging.set_verbosity(optuna.logging.WARNING)
 
     outdir = Path(args.output_dir)
@@ -525,6 +538,8 @@ def main():
                                         for f in dev_frames]},
         "activity_thresholds": {"dmax": DMAX_THR, "pdc50": PDC50_THR},
         "training": {"version": 2, "inner_split": "scaffold", "metric": "rmse_or_ap",
+                     "measurement_policy": args.measurement_policy,
+                     "test_measurement_policy": args.test_measurement_policy,
                      "seed": args.seed, "n_repeats": args.n_repeats, "n_folds": args.n_folds,
                      "device": args.device,
                      "n_inner": args.n_inner, "n_trials": args.n_trials,
@@ -553,13 +568,20 @@ def main():
                if args.test_file and args.exclude_test_overlap else None)
     if args.exclude_test_scaffolds:
         exclude = set(exclude or ()) | test_scaffold_overlap_smiles(dev_frames, args.test_file)
-    dev_dt = FusionData.from_csv(dev_frames, encoder=ctx, featurizer=featurizer,
+    training_frames = [prepare_measurements(f, args.measurement_policy) for f in dev_frames]
+    quality = [f.attrs.get("measurement_quality", {"policy": "legacy"}) for f in training_frames]
+    logger.info("Measurement preparation: %s", quality)
+    dev_dt = FusionData.from_csv(training_frames, encoder=ctx, featurizer=featurizer,
                                  exclude_smiles=exclude, verbose=True)
-    test_dt = (FusionData.from_csv([args.test_file], encoder=ctx, featurizer=featurizer,
-                                   verbose=True)
-               if args.test_file else None)
+    test_dt = None
+    if args.test_file:
+        test_frame = pd.read_csv(args.test_file, low_memory=False)
+        test_frame.attrs["name"] = Path(args.test_file).stem
+        test_frame = prepare_measurements(test_frame, args.test_measurement_policy)
+        test_dt = FusionData.from_csv([test_frame], encoder=ctx, featurizer=featurizer, verbose=True)
     (outdir / "data_summary.json").write_text(json.dumps({
         "source_rows": sum(len(f) for f in dev_frames),
+        "measurement_quality": quality,
         "encoded_rows": len(dev_dt.table), "excluded_overlap_rows": dev_dt.excluded,
         "block_dims": dev_dt.dims,
         "tasks": {task: {"n_labels": int(np.isfinite(dev_dt.target(task)).sum()),

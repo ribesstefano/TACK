@@ -1,229 +1,280 @@
-"""Tests for the `tack serve` HTTP layer.
+"""Tests for the TACKPredictor-backed HTTP server.
 
-Everything here runs against the synthetic `fake_cache` and a two-member ensemble fitted
-on noise: the point is the request/response contract — alignment, invalid-SMILES
-handling, context reuse — not prediction quality.
+The fixtures fit a deliberately tiny predictor rather than loading a published
+bundle: the server's contract is about alignment, key shape and error handling,
+none of which depend on the model being good.
 """
+from __future__ import annotations
+
+import pickle
+
 import numpy as np
+import pandas as pd
 import pytest
-from fusion_fixtures import ASSAYS, CELLS, SEQS, SMILES
 
 pytest.importorskip("fastapi", reason="needs the `serve` extra")
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from tackai.fusion.data import FusionData  # noqa: E402
-from tackai.fusion.mol_encoder import MolEncoder  # noqa: E402
-from tackai.fusion.xgb_ensemble import XGBStackedEnsemble  # noqa: E402
-from tackai.serve.app import (Service, _check_layout, _expected_n_features,  # noqa: E402
-                              create_app)
-from tackai.serve.schemas import ContextSpec  # noqa: E402
+from tackai.fast.model import TACKPredictor  # noqa: E402
+from tackai.serve.app import Service, create_app, load_service  # noqa: E402
+from tackai.serve.schemas import OUTPUT_KEYS, ContextSpec  # noqa: E402
 
-BAD_SMILES = "this-is-not-a-molecule"
+SMILES = ["CCO", "c1ccccc1", "CCN", "CCC", "CCOC", "c1ccncc1", "CCCO", "CC(=O)O",
+          "CCCC", "c1ccc(O)cc1", "CCCN", "CNC"]
+POI = "MEVQLGLGRVYPRPPSKTYRGAFQNLFQSVREVIQ"
+CELLS = ["CVCL_0030", "CVCL_0395"]
 
 
 def _context() -> dict:
-    return {"poi_seq": SEQS["poi"][0], "e3_seq": SEQS["e3"][0],
-            "cell_id": CELLS[0], "assay": ASSAYS[0], "assay_time": 24.0}
+    return {"poi": POI, "e3": "CRBN", "cell": CELLS[0], "assay": "western blot",
+            "time": 24.0}
 
 
-def _ensemble(n_columns: int, task: str = "regression", n_models: int = 2):
-    """Two XGBoost members fitted on noise of the right width."""
-    from xgboost import XGBClassifier, XGBRegressor
-
+def _frame() -> pd.DataFrame:
     rng = np.random.default_rng(0)
-    X = rng.normal(size=(40, n_columns)).astype(np.float32)
-    models = []
-    for seed in range(n_models):
-        if task == "regression":
-            model = XGBRegressor(n_estimators=3, max_depth=2, random_state=seed)
-            model.fit(X, rng.normal(size=40))
-        else:
-            model = XGBClassifier(n_estimators=3, max_depth=2, random_state=seed)
-            model.fit(X, rng.integers(0, 2, size=40))
-        models.append(model)
-    return XGBStackedEnsemble(models)
+    n = len(SMILES)
+    return pd.DataFrame({
+        "smiles": SMILES,
+        "poi": [POI] * n,
+        "e3": ["CRBN" if i % 2 else "VHL" for i in range(n)],
+        "cell": [CELLS[i % 2] for i in range(n)],
+        "assay": ["western blot"] * n,
+        "time": [24.0] * n,
+        # A regression target and a classification one, so the uniform key shape is
+        # exercised across both task types.
+        "dmax": rng.uniform(0.1, 0.95, n),
+        "activity": np.array([i % 2 for i in range(n)], dtype=float),
+    })
 
 
-@pytest.fixture
-def service(fake_cache):
-    """A Service over the synthetic cache serving all three tasks, with a default context."""
-    data = FusionData(featurizer=MolEncoder(n_workers=1))
-    ensembles = {"dmax": _ensemble(data.n_columns),
-                 "pdc50": _ensemble(data.n_columns),
-                 "activity": _ensemble(data.n_columns, task="classification")}
-    service = Service(ensembles, data, model_source="test",
-                      default_context=ContextSpec(**_context()))
-    yield service
-    service.close()
+def _predictor(target: str, kind: str) -> TACKPredictor:
+    """A two-fold predictor over a handful of molecules."""
+    from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
+
+    estimator = (RandomForestClassifier(n_estimators=4, random_state=0)
+                 if kind == "classification"
+                 else RandomForestRegressor(n_estimators=4, random_state=0))
+    model = TACKPredictor(fp_size=64, radius=2, estimator=estimator,
+                          task_types={target: kind}, n_jobs=1,
+                          cell_encoding="onehot")
+    model.fit(_frame(), target, n_folds=2, n_repeats=1, random_seed=0, verbose=0)
+    return model
 
 
-@pytest.fixture
-def client(service):
-    with TestClient(create_app(service)) as test_client:
-        yield test_client
+@pytest.fixture(scope="module")
+def service() -> Service:
+    return Service({"dmax": _predictor("dmax", "regression"),
+                    "activity": _predictor("activity", "classification")},
+                   model_source="test-bundles",
+                   default_context=ContextSpec(**_context()))
 
 
-def test_health_and_info(client):
+@pytest.fixture(scope="module")
+def client(service) -> TestClient:
+    return TestClient(create_app(service))
+
+
+# ---------------------------------------------------------------------------
+# Basics
+# ---------------------------------------------------------------------------
+
+def test_health(client):
     assert client.get("/health").json() == {"status": "ok"}
-    info = client.get("/info").json()
-    assert set(info["tasks"]) == {"dmax", "pdc50", "activity"}
-    assert info["tasks"]["dmax"]["task_type"] == "regression"
-    assert info["tasks"]["activity"]["task_type"] == "classification"
-    assert info["tasks"]["dmax"]["n_models"] == 2
-    assert info["tasks"]["dmax"]["calibrated"] is False
-    assert "mean" in info["tasks"]["dmax"]["output_keys"]
-    assert info["has_default_context"] is True
 
 
-def test_predict_uses_default_context(client):
-    response = client.post("/predict", json={"smiles": SMILES[:4]})
+def test_info_describes_every_loaded_task(client):
+    body = client.get("/info").json()
+    assert set(body["tasks"]) == {"dmax", "activity"}
+    assert body["has_default_context"] is True
+    assert body["tasks"]["dmax"]["task_type"] == "regression"
+    assert body["tasks"]["activity"]["task_type"] == "classification"
+    assert body["n_columns"] > 0
+
+
+def test_info_reports_the_closed_vocabularies(client):
+    """An unseen category encodes as all-zeros, so a caller needs to see the list."""
+    vocab = client.get("/info").json()["tasks"]["dmax"]["vocabularies"]
+    assert "CRBN" in vocab["e3"] and "VHL" in vocab["e3"]
+
+
+# ---------------------------------------------------------------------------
+# The response contract
+# ---------------------------------------------------------------------------
+
+def test_every_task_returns_the_same_keys(client):
+    """Uniform keys are the point: no `activity`-returns-proba-never-mean trap."""
+    body = client.post("/predict", json={"smiles": SMILES[:3]}).json()
+    for task in body["tasks"]:
+        assert sorted(body["predictions"][task]) == sorted(OUTPUT_KEYS)
+
+
+def test_raw_equals_weighted_mean(client):
+    """They coincide by construction; a divergence means the pooling changed."""
+    body = client.post("/predict", json={"smiles": SMILES[:4]}).json()
+    for task in body["tasks"]:
+        out = body["predictions"][task]
+        assert out["raw"] == pytest.approx(out["weighted_mean"])
+
+
+def test_invalid_smiles_is_null_not_an_error(client):
+    """REINVENT posts whatever its policy proposes; a 4xx would abort the run."""
+    smiles = [SMILES[0], "not-a-molecule", SMILES[1]]
+    response = client.post("/predict", json={"smiles": smiles})
     assert response.status_code == 200
     body = response.json()
-    assert body["tasks"] == ["dmax", "pdc50", "activity"]
-    assert set(body["predictions"]) == {"dmax", "pdc50", "activity"}
-    assert body["n_invalid"] == 0
-    for task in ("dmax", "pdc50", "activity"):
-        for values in body["predictions"][task].values():
-            assert len(values) == 4
-
-
-def test_payload_keys_are_the_ensembles_own(client, service):
-    """The response must not rename or reduce what `ensemble.predict` returns."""
-    body = client.post("/predict", json={"smiles": SMILES[:2]}).json()
-    for task, ensemble in service.ensembles.items():
-        import numpy as np
-        X = np.zeros((2, service.data.n_columns), dtype=np.float32)
-        assert set(body["predictions"][task]) == set(ensemble.predict(X))
-    assert {"mean", "std", "std_noise", "std_disagreement"} == set(body["predictions"]["dmax"])
-    assert {"proba", "entropy_total", "entropy_aleatoric",
-            "entropy_epistemic"} == set(body["predictions"]["activity"])
-
-
-def test_invalid_smiles_is_none_not_an_error(client):
-    """One malformed molecule must not fail a batch, and must stay in position."""
-    smiles = [SMILES[0], BAD_SMILES, SMILES[1]]
-    body = client.post("/predict", json={"smiles": smiles}).json()
-    dmax = body["predictions"]["dmax"]
-    assert dmax["mean"][1] is None and dmax["std"][1] is None
-    assert dmax["mean"][0] is not None and dmax["mean"][2] is not None
-    assert body["predictions"]["activity"]["proba"][1] is None
     assert body["n_invalid"] == 1
-    assert len(dmax["mean"]) == 3
+    for task in body["tasks"]:
+        for key in OUTPUT_KEYS:
+            values = body["predictions"][task][key]
+            assert len(values) == 3
+            assert values[1] is None
+            assert values[0] is not None
 
 
-def test_all_invalid_batch(client):
-    body = client.post("/predict", json={"smiles": [BAD_SMILES, BAD_SMILES]}).json()
-    assert body["predictions"]["dmax"]["mean"] == [None, None]
+def test_all_invalid_batch_still_aligns(client):
+    body = client.post("/predict", json={"smiles": ["xx", "yy"]}).json()
     assert body["n_invalid"] == 2
+    assert body["predictions"]["dmax"]["calibrated"] == [None, None]
 
 
 def test_empty_batch_keeps_the_task_keys(client):
-    """An empty batch is shaped like a full one, so a client can index it blindly."""
+    """An empty batch is shaped like a full one, so a client need not special-case."""
     body = client.post("/predict", json={"smiles": []}).json()
     assert body["n_invalid"] == 0
-    assert body["predictions"]["dmax"]["mean"] == []
-    assert {"mean", "std"} <= set(body["predictions"]["dmax"])
-    assert "proba" in body["predictions"]["activity"]
+    for task in body["tasks"]:
+        assert sorted(body["predictions"][task]) == sorted(OUTPUT_KEYS)
+        assert body["predictions"][task]["raw"] == []
 
 
-def test_explicit_context_overrides_default(client, service):
-    other = {**_context(), "cell_id": CELLS[1]}
-    body = client.post("/predict", json={"smiles": SMILES[:2], "context": other}).json()
-    assert len(body["predictions"]["dmax"]["mean"]) == 2
-    assert ContextSpec(**other).cache_key() in service._context_cache
-    # A second request without a context encodes the default separately, rather than
-    # reusing whichever context happened to come through last.
-    client.post("/predict", json={"smiles": SMILES[:2]})
-    assert len(service._context_cache) == 2
+def test_values_line_up_with_the_population(client):
+    body = client.post("/predict", json={"smiles": SMILES}).json()
+    for task in body["tasks"]:
+        assert len(body["predictions"][task]["raw"]) == len(SMILES)
 
 
-def test_context_is_encoded_once_per_batch(client, service):
-    """The whole point of the shared-context path: repeated requests re-use the vector."""
-    service._context_cache.clear()
-    for _ in range(3):
-        client.post("/predict", json={"smiles": SMILES[:2], "context": _context()})
-    assert len(service._context_cache) == 1
+# ---------------------------------------------------------------------------
+# Context handling
+# ---------------------------------------------------------------------------
+
+def test_explicit_context_reaches_the_model(client, service):
+    """A per-request context must override the server's default, not be ignored.
+
+    Asserted on the design matrix rather than on the returned numbers: a four-tree
+    forest over 64 fingerprint bits may well split on no cell column at all, so
+    identical predictions would prove nothing either way. `transform` builds the
+    override's blocks locally and leaves the cached context alone, so calling it
+    here cannot perturb the module-scoped service.
+    """
+    other = {**_context(), "cell": CELLS[1]}
+    model = service.predictors["dmax"]
+    default = model.transform(SMILES[:3], context=_context())
+    override = model.transform(SMILES[:3], context=other)
+    assert not np.allclose(default, override)
+
+    body = client.post("/predict", json={"smiles": SMILES[:3],
+                                         "context": other}).json()
+    raw = body["predictions"]["dmax"]["raw"]
+    assert len(raw) == 3 and all(value is not None for value in raw)
 
 
-def test_records_path_with_heterogeneous_contexts(client, tiny_records):
-    response = client.post("/predict/records", json={"records": tiny_records})
-    assert response.status_code == 200
-    body = response.json()
-    assert len(body["predictions"]["dmax"]["mean"]) == len(tiny_records)
-    assert body["n_invalid"] == 0
+def test_a_server_without_a_default_context_refuses_a_bare_batch():
+    bare = Service({"dmax": _predictor("dmax", "regression")},
+                   model_source="test-bundles")
+    response = TestClient(create_app(bare)).post("/predict",
+                                                 json={"smiles": SMILES[:2]})
+    assert response.status_code == 422
+    assert "context" in response.json()["detail"].lower()
+
+
+def test_records_path_accepts_per_row_contexts(client):
+    records = [dict(_context(), smiles=s, cell=CELLS[i % 2])
+               for i, s in enumerate(SMILES[:4])]
+    body = client.post("/predict/records", json={"records": records}).json()
+    assert len(body["predictions"]["dmax"]["raw"]) == 4
 
 
 def test_records_must_not_be_empty(client):
     assert client.post("/predict/records", json={"records": []}).status_code == 422
 
 
-def test_unknown_field_is_rejected(client):
-    """`extra="forbid"` turns a typo'd context key into a 422, not a silent default."""
-    bad = {**_context(), "cell_line_id": CELLS[0]}
-    assert client.post("/predict", json={"smiles": SMILES[:1], "context": bad}).status_code == 422
+def test_unknown_context_field_is_rejected(client):
+    """`extra="forbid"` catches a client still sending the pre-rewrite field names."""
+    response = client.post("/predict", json={
+        "smiles": SMILES[:1], "context": {"poi_seq": POI, "e3_seq": "x"}})
+    assert response.status_code == 422
 
 
-def test_missing_context_without_default_is_422(fake_cache):
-    data = FusionData(featurizer=MolEncoder(n_workers=1))
-    service = Service({"dmax": _ensemble(data.n_columns)}, data, model_source="test")
-    try:
-        with TestClient(create_app(service)) as test_client:
-            response = test_client.post("/predict", json={"smiles": SMILES[:1]})
-            assert response.status_code == 422
-            assert "no context" in response.json()["detail"].lower()
-    finally:
-        service.close()
+# ---------------------------------------------------------------------------
+# Shared featuriser
+# ---------------------------------------------------------------------------
+
+def test_tasks_of_one_geometry_share_a_featuriser(service):
+    """Molecules are fingerprinted once per request, not once per task."""
+    assert service._encoders["dmax"] is service._encoders["activity"]
 
 
-def test_a_single_task_server_serves_only_that_task(fake_cache):
-    data = FusionData(featurizer=MolEncoder(n_workers=1))
-    service = Service({"activity": _ensemble(data.n_columns, task="classification")},
-                      data, model_source="test",
-                      default_context=ContextSpec(**_context()))
-    try:
-        with TestClient(create_app(service)) as test_client:
-            assert list(test_client.get("/info").json()["tasks"]) == ["activity"]
-            body = test_client.post("/predict", json={"smiles": SMILES[:3]}).json()
-            assert body["tasks"] == ["activity"]
-            assert set(body["predictions"]) == {"activity"}
-            assert all(0.0 <= v <= 1.0 for v in body["predictions"]["activity"]["proba"])
-    finally:
-        service.close()
+def test_a_differing_geometry_gets_its_own_featuriser():
+    """Sharing an encoder across geometries would silently mis-featurise."""
+    wide = TACKPredictor(fp_size=128, radius=2,
+                         task_types={"dmax": "regression"}, n_jobs=1,
+                         cell_encoding="onehot")
+    wide.fit(_frame(), "dmax", n_folds=2, n_repeats=1, random_seed=0, verbose=0)
+    mixed = Service({"dmax": _predictor("dmax", "regression"), "other": wide},
+                    model_source="test-bundles")
+    assert mixed._encoders["dmax"] is not mixed._encoders["other"]
 
 
-def test_expected_n_features_reads_the_members(fake_cache):
-    data = FusionData(featurizer=MolEncoder(n_workers=1))
-    assert _expected_n_features(_ensemble(data.n_columns)) == data.n_columns
+# ---------------------------------------------------------------------------
+# Bundle portability -- the server image has no pyarrow
+# ---------------------------------------------------------------------------
 
+def test_a_saved_bundle_carries_no_pyarrow_reference(tmp_path):
+    """pandas 3 backs its string dtype with Arrow and prints it as a bare `str`.
 
-def test_a_matching_layout_passes(fake_cache):
-    data = FusionData(featurizer=MolEncoder(n_workers=1))
-    _check_layout({"dmax": _ensemble(data.n_columns)}, data)  # must not raise
-
-
-def test_a_layout_mismatch_is_refused_before_serving(fake_cache):
-    """The real failure mode behind `Feature shape mismatch`.
-
-    A design matrix narrower than the members were fitted on is knowable at load time;
-    letting it through means an xgboost ValueError on every request for the life of the
-    server. The message has to name the protein space, which is what actually differs.
+    One Arrow-backed label anywhere in the state makes pyarrow a hard import for
+    every consumer, including `apptainer/serve.sif`, which does not have it.
     """
-    data = FusionData(featurizer=MolEncoder(n_workers=1))
-    wrong = _ensemble(data.n_columns + 46)  # per_block vs combined, as published
-    with pytest.raises(ValueError, match="protein embedding space"):
-        _check_layout({"dmax": wrong}, data)
+    model = _predictor("dmax", "regression")
+    bundle = model.save_pretrained(tmp_path / "bundle")
+    assert b"pyarrow" not in (bundle / "state.pkl").read_bytes()
 
 
-def test_the_mismatch_message_names_the_offending_task(fake_cache):
-    data = FusionData(featurizer=MolEncoder(n_workers=1))
-    ensembles = {"dmax": _ensemble(data.n_columns),
-                 "pdc50": _ensemble(data.n_columns + 46)}
-    with pytest.raises(ValueError, match="pdc50 on"):
-        _check_layout(ensembles, data)
+def test_a_saved_bundle_round_trips_without_changing_predictions(tmp_path):
+    model = _predictor("dmax", "regression")
+    before = model.predict(SMILES[:4], context=_context())["dmax"]
+    bundle = model.save_pretrained(tmp_path / "bundle")
+    after = TACKPredictor.from_pretrained(bundle).predict(
+        SMILES[:4], context=_context())["dmax"]
+    np.testing.assert_allclose(before, after, atol=1e-9)
 
 
-def test_openapi_schema_is_served(client):
-    schema = client.get("/openapi.json").json()
-    assert "/predict" in schema["paths"]
-    assert "/predict/records" in schema["paths"]
+def test_loading_a_directory_of_task_subfolders(tmp_path):
+    """The published layout: one subfolder per task, named after the task."""
+    _predictor("dmax", "regression").save_pretrained(tmp_path / "dmax")
+    service = load_service(model=str(tmp_path), tasks=["dmax"],
+                           context=ContextSpec(**_context()))
+    assert service.tasks == ["dmax"]
+
+
+def test_asking_for_a_task_the_bundle_does_not_hold_is_refused(tmp_path):
+    _predictor("dmax", "regression").save_pretrained(tmp_path / "pdc50")
+    with pytest.raises(ValueError, match="holds"):
+        load_service(model=str(tmp_path), tasks=["pdc50"],
+                     context=ContextSpec(**_context()))
+
+
+def test_reports_survive_the_portability_conversion(tmp_path):
+    """The conversion must not quietly drop the provenance it is rewriting."""
+    model = _predictor("dmax", "regression")
+    restored = TACKPredictor.from_pretrained(
+        model.save_pretrained(tmp_path / "bundle"))
+    assert set(restored.training_results_) == set(model.training_results_)
+    before = model.training_results_["fold_metrics"].reset_index(drop=True)
+    after = restored.training_results_["fold_metrics"].reset_index(drop=True)
+    # The labels are deliberately object dtype after conversion where they were
+    # Arrow-backed before, which is the whole point, so neither the column nor the
+    # value dtypes are compared -- only that every label and every number survived.
+    assert after.columns.dtype == object
+    pd.testing.assert_frame_equal(after, before, check_dtype=False,
+                                  check_column_type=False, check_index_type=False)

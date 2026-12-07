@@ -6,14 +6,16 @@ from dataclasses import dataclass, field
 @dataclass(frozen=True)
 class Config:
     # Embeddings information
-    morgan_radius: int = 10 # 15
-    fingerprint_size: int = 256 # 224
+    morgan_radius: int = 2
+    fingerprint_size: int = 512
     protein_embedding_size: int = 1024
     cell_embedding_size: int = 768
 
     # Data information
-    dmax_threshold: float = 0.6
-    pdc50_threshold: float = 6.0
+    # Active = DC50 < 100 nM (pDC50 > 7) and Dmax > 80%, matching DMAX_THR/PDC50_THR
+    # in tackai.fusion.data and get_bin_label's defaults in tackai.data.tasks.
+    dmax_threshold: float = 0.80
+    pdc50_threshold: float = 7.0
     active_label: str = field(default=f"Active (Dmax {dmax_threshold}, pDC50 {pdc50_threshold})")
     e3_ligase2uniprot: dict = field(default_factory=lambda: {
             "VHL": "P40337",

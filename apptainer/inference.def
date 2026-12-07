@@ -1,0 +1,143 @@
+Bootstrap: docker
+From: ubuntu:22.04
+
+# Default profile: everything needed to load a published TACK ensemble and
+# score molecules -- the torch-free `tackai.fusion` path (`FusionData` +
+# `XGBStackedEnsemble`) plus the legacy `EnsemblePredictor`'s non-Lightning
+# half -- i.e. the base dependencies of pyproject.toml, no extra, plus `dev`
+# (matplotlib/seaborn/shap/jupyter/pytest) so this image can also run the test
+# suite and a notebook. See apptainer/README.md for the general recipe this
+# follows and for which image to pick.
+#
+# Not here: torch (`gp` extra -> `tackai.fusion.gp`, `tackai.fusion.ensemble`),
+# the Lightning/Hydra training stack (`training` extra), and fastapi/uvicorn
+# (`serve` extra). Use training.def or serve.def for those.
+
+%files
+    pyproject.toml /opt/repo/pyproject.toml
+    uv.lock /opt/repo/uv.lock
+    # hatchling reads both of these from [project] at install time, so the
+    # editable install fails without them.
+    README.md /opt/repo/README.md
+    LICENSE /opt/repo/LICENSE
+    # [tool.hatch.build.targets.wheel] packages
+    tackai /opt/repo/tackai
+    tack_dataset /opt/repo/tack_dataset
+    configs /opt/repo/configs
+    scripts /opt/repo/scripts
+    test /opt/repo/test
+
+%post
+    set -eux
+    export DEBIAN_FRONTEND=noninteractive
+    # apt normally drops privileges to the _apt user. In a rootless build with
+    # no /etc/subuid mapping (the case on the Berzelius login node -- see
+    # apptainer/README.md, "--fakeroot is unavailable here") that setgroups()
+    # call fails and every download dies. Forcing the sandbox user back to root
+    # is harmless on hosts where fakeroot does work.
+    APT_OPTS="-o APT::Sandbox::User=root"
+    apt-get $APT_OPTS update
+    # libxrender1/libxext6/libsm6: rdkit.Chem.Draw needs them even headless.
+    # libgomp1: OpenMP runtime for xgboost/sklearn.
+    apt-get $APT_OPTS install -y --no-install-recommends \
+        ca-certificates curl git build-essential \
+        libxrender1 libxext6 libsm6 libgomp1
+    rm -rf /var/lib/apt/lists/*
+
+    curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/opt/uv-bin sh
+    export PATH="/opt/uv-bin:${PATH}"
+    uv python install 3.12
+
+    # UV_PROJECT_ENVIRONMENT keeps the venv OUTSIDE /opt/repo, so bind-mounting
+    # a live checkout over /opt/repo at runtime (see apptainer/README.md) never
+    # shadows it.
+    export UV_CACHE_DIR=/opt/uv-cache
+    export UV_PROJECT_ENVIRONMENT=/opt/venv
+    export UV_LINK_MODE=copy
+    cd /opt/repo
+    # Install only the dependency versions recorded in the committed lock.
+    uv sync --frozen --extra dev
+    rm -rf /opt/uv-cache
+
+%environment
+    export VIRTUAL_ENV=/opt/venv
+    export PATH=/opt/uv-bin:/opt/venv/bin:${PATH}
+    export UV_PROJECT_ENVIRONMENT=/opt/venv
+    # xgboost and sklearn each vendor their own libomp; one thread avoids the
+    # oversubscription that makes batch scoring slower than single-threaded.
+    export OMP_NUM_THREADS=${OMP_NUM_THREADS:-1}
+
+%runscript
+    cd /opt/repo
+    exec python "$@"
+
+%apprun tack
+    cd /opt/repo
+    exec tack "$@"
+
+%apprun predict
+    cd /opt/repo
+    exec tack predict "$@"
+
+%apprun pytest
+    cd /opt/repo
+    exec pytest "$@"
+
+%apprun notebook
+    cd /opt/repo
+    exec jupyter lab --no-browser --ip=0.0.0.0 --port="${JUPYTER_PORT:-8888}" \
+        --notebook-dir=/opt/repo "$@"
+
+%test
+    # Catches missing system libs and a broken editable install at build time.
+    # It does not prove an ensemble loads -- that needs TACKAI_CACHE and the
+    # Hub, so do it yourself after building (see %help).
+    /opt/venv/bin/python -c "import rdkit, xgboost, sklearn, pandas, numpy; print('base imports OK')"
+    /opt/venv/bin/python -c "from rdkit.Chem import Draw; print('rdkit Draw OK')"
+    /opt/venv/bin/python -c "from tackai.fusion.data import FusionData; from tackai.fusion.xgb_ensemble import XGBStackedEnsemble; print('fusion imports OK')"
+    test -x /opt/venv/bin/tack || { echo "missing tack console script"; exit 1; }
+
+%labels
+    profile inference
+    pyproject_extra none (base dependencies only) dev
+
+%help
+    Inference profile: load a TACK ensemble and score molecules. Base
+    dependencies + `dev` (plots/notebooks/pytest). No torch, no Lightning/Hydra
+    training stack, no HTTP server -- see training.def and serve.def.
+
+    Build (from the repo root; needs internet, so the login node, never a
+    Slurm job):
+        apptainer build --ignore-fakeroot-command \
+            apptainer/inference.sif apptainer/inference.def
+
+    Run. bind_live_repo.sh mounts your live checkout over the image's
+    build-time snapshot, so edits are picked up with no rebuild (tackai is
+    installed editable). TACKAI_CACHE is not baked in -- bind it and point the
+    variable at it:
+        apptainer exec $(bash apptainer/bind_live_repo.sh) \
+            --bind /proj/berzelius-2026-62/users/x_steri/TACKOS-top/cache/TACK:/cache \
+            --env TACKAI_CACHE=/cache \
+            apptainer/inference.sif tack predict \
+            --repo-id ailab-bio/TACK-ensembles --subfolder dmax_caruana \
+            --input-csv compounds.csv --output-csv predictions.csv
+
+    Never regenerate TACKAI_CACHE casually: the surrogates need the embedding
+    versions used at training time, and a mismatched protein embedding space
+    gives "Feature shape mismatch" on every prediction.
+
+    .env is a dotfile, so bind_live_repo.sh does not mount it and load_dotenv()
+    finds nothing. Pass secrets explicitly instead:
+        --env HF_TOKEN="$HF_TOKEN"     # ailab-bio/* repos are private
+    and pre-fetch from the Hub on the login node: Berzelius compute nodes have
+    no reliable outbound internet.
+
+    xgboost's PyPI wheel is CUDA-enabled and probes for a usable GPU even for
+    CPU-only work. On a host with a present-but-unusable GPU
+    (compute_mode=Prohibited, as on many login nodes) this raises XGBoostError
+    for .fit() regardless of device='cpu', and .predict() goes through the same
+    DMatrix path -- so treat plain inference as suspect there until checked. If
+    you hit it, take a GPU allocation and add --nv.
+
+    Other apps: --app tack (the full CLI), --app pytest, --app notebook (see
+    apptainer/README.md, "Developing against a container").

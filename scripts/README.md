@@ -4,12 +4,10 @@ Standalone entry points around the `tackai` package: embedding generation, model
 training, ensemble selection and publishing, inference, figures, and the Slurm
 wrappers that drive them on a cluster.
 
-Scripts here are **not** the main CLI. Day-to-day training, prediction and
-evaluation go through the `tack` console script (`tack train`, `tack predict`,
-`tack collect`, `tack evaluate` — see the repo [README](../README.md) and
-[CLAUDE.md](../CLAUDE.md)). What lives in `scripts/` is either a one-off
-pipeline stage, a maintainer tool, or an experiment whose configuration is the
-script itself.
+The fast fusion workflow uses `training/train_fast_models.py` for fitting,
+calibration and native export, and the HF-only tutorial for inference. The
+legacy MLP/BERT workflow uses `tack train`, `tack predict`, `tack collect` and
+`tack evaluate`. See [REPRODUCING.md](../REPRODUCING.md) for the supported fast path.
 
 ## 📂 Layout
 
@@ -27,12 +25,11 @@ script itself.
 
 ## 🔧 Prerequisites
 
-Install the package and activate the environment as described in the repo
-[README](../README.md), then set `TACKAI_CACHE` (see "Environment Setup" in
-[CLAUDE.md](../CLAUDE.md)). Every command below is run from the repo root.
-
-Scripts that read the dataset or push to the Hub need an `HF_TOKEN` in `.env`;
-scripts that touch embeddings need `TACKAI_CACHE` to point at a populated cache.
+On HPC, use the appropriate Apptainer image and bind the live checkout; do not
+activate a host venv. Commands below assume the repository root. Set writable
+`HF_HOME`/`TACKAI_CACHE` paths before downloads and unset host `PYTHONPATH`.
+The public AutoTPDplus/model/context snapshots do not require `HF_TOKEN`;
+Hub writes and private replacement repositories need an appropriate token.
 
 > **Regenerating a cached embedding table changes the embedding space.** The
 > pretrained ensembles were fitted against the published tables — a mismatched
@@ -42,78 +39,55 @@ scripts that touch embeddings need `TACKAI_CACHE` to point at a populated cache.
 
 ## 🎯 `training/` — model training
 
-### `train_fast_models.py` / `calibrate_fast_models.py` (fusion surrogates)
+### `train_fast_models.py` (fast fusion ensembles)
 
-The current fast-surrogate path. Repeated 5×5 CV with per-fold Optuna tuning,
-then a separate calibration pass that turns the fold models into a calibrated
-`XGBStackedEnsemble`.
+This is the canonical fast-model trainer. It reads the pinned public AutoTPDplus
+PROTAC split and immutable HF context cache, prepares exact point labels and
+endpoint times, reserves test/calibration rows, and exports calibrated native
+ensembles locally. No embedding regeneration or separate calibrator is needed.
+
+Defaults are one five-fold repeat, one fixed regularized baseline trial per
+fold, grouped inner stopping, ordinary regression loss and uniform weights.
+`--n-trials 20` opts into a search. Activity means DC50 < 100 nM and Dmax > 80%.
 
 ```bash
-# Train. Resumable: a fold whose model+params JSONs exist is skipped.
-# Development rows come from ailab-bio/AutoTPDplus; the context tables are downloaded
-# fresh from ailab-bio/TACK-Context-Encoding (needs HF_TOKEN in .env while it is private).
+# Run in the training image/compute allocation; see REPRODUCING.md for binds.
 python scripts/training/train_fast_models.py \
-    --dataset-revision <dataset-sha> \
-    --test-file data/yaochen/PROTAC-test.csv \
-    --tasks dmax pdc50 activity \
-    --output-dir outputs/fast_models
+    --dataset-revision 438177a7617386e76188e138a2c6b3da96f010f1 \
+    --context-revision f3e1d9f8b4084e4af2a9f3c5cf5501f6819c3b2c \
+    --tasks dmax pdc50 activity --output-dir outputs/fast_models_new
 
-# Fit stacking weights + conformal/temperature calibration on a held-out CSV,
-# then save (locally, or straight to the Hub with --repo-id).
-python scripts/training/calibrate_fast_models.py \
-    --model-dir outputs/fast_models/dmax --task dmax \
-    --test-file data/yaochen/test.csv \
-    --output-dir ensembles/dmax --plots-dir plots/dmax
+# Or submit one job for all tasks, overriding account/partition for your cluster.
+sbatch --account=ACCOUNT --partition=CPU_PARTITION \
+    scripts/training/train_fast_models.slurm all \
+    --output-dir outputs/fast_models_new \
+    --dataset-revision 438177a7617386e76188e138a2c6b3da96f010f1 \
+    --context-revision f3e1d9f8b4084e4af2a9f3c5cf5501f6819c3b2c
 ```
 
-Per-fold metrics land in `<output-dir>/fold_metrics.csv`; models are cached as
-`<task>_repeat<i>_fold<j>.json` / `.params.json`. Tasks: `dmax`, `pdc50`,
-`activity`. CV shape is tunable (`--n-repeats`, `--n-folds`, `--n-trials`,
-`--n-inner`, `--seed`). `calibrate_fast_models.py` takes one `--task` at a
-time, and `--output-dir` without `--repo-id` saves locally without touching the
-network.
+One run writes `ensembles/{dmax,pdc50,activity}`, fold metrics, saved splits and
+provenance. A resume checks data hashes, versions, labels, splits and feature
+layout before reusing completed folds. Use a fresh directory for a new contract.
+The wrapper defaults to eight CPU cores and two hours; request a GPU and pass
+`--device cuda` when appropriate. Prefetch HF snapshots before offline jobs.
 
-Rows are carved **test → calibration → training**, each step blind to what the
-previous one reserved:
+An external `--test-file` excludes matching development molecules by default;
+otherwise a common Butina test split is reserved first. Scaffold-grouped
+calibration rows are excluded from every member. Weights/noise fitting and
+conformal calibration use separate scaffold groups within that holdout.
+`--measurement-policy legacy` reproduces historical label preparation, and
+`--test-measurement-policy legacy` preserves an explicitly frozen historical test.
 
-* **test** — `--test-file`, or, without one, whole Taylor-Butina clusters of the
-  development molecules (`--test-frac` 0.1, `--butina-cutoff` 0.65,
-  `--butina-seed` 42), saved as `<task>/test.npz`;
-* **calibration** — `--calibration-frac` (0.1) of the rest, grouped by scaffold,
-  saved as `<task>/calibration.npz`; `--calibration-frac 0` holds nothing out and
-  performs no calibration;
-* **training** — the remainder, cross-validated.
+All task bundles are saved locally. `--push-to-hub REPO_ID` optionally publishes
+private task subfolders (`--no-private` for public). Bundles record their exact
+context revision and column layout; `ensemble.load_data()` restores them.
+The current review release is documented in [the model audit](../docs/FAST_MODELS_DEBUG.md).
 
-`--push-to-hub <repo-id>` assembles each task's folds into an
-`XGBStackedEnsemble`, fits the stacking weights and the conformal quantile /
-temperature on that calibration holdout, saves it under
-`<output-dir>/ensembles/<task>` and pushes it to a **private** repo under the
-subfolder `<task>` (`--no-private` to make it public). That is the one-shot
-alternative to running `calibrate_fast_models.py` per task against a separate
-test CSV.
-
-`train_fast_models.slurm` runs one task per job on CPU (`berzelius-cpu`, 32 cores) out
-of `apptainer/training.sif`; the task is the first argument:
-
-```bash
-sbatch -J tack-fast-dmax     scripts/training/train_fast_models.slurm dmax
-sbatch -J tack-fast-pdc50    scripts/training/train_fast_models.slurm pdc50
-sbatch -J tack-fast-activity scripts/training/train_fast_models.slurm activity
-# Overrides by environment variable, extra flags passed through:
-N_TRIALS=20 PUSH_TO_HUB=ailab-bio/TACK-Fast-Ensemble \
-    sbatch -J tack-fast-dmax scripts/training/train_fast_models.slurm dmax --butina-cutoff 0.5
-```
-
-`-J` only names the job and its log files. Each task writes its own
-`--output-dir` (`outputs/fast_models/<task>`), because all three otherwise
-overwrite one `fold_metrics.csv` and `provenance.json`. Budget **~3.5 h per
-task**: 3775 XGBoost fits (25 folds × (50 trials × 3 inner folds + 1 refit)),
-measured at 7–9 min per fold on the 2026-11-06 dmax run (4262 rows, 4096-bit
-fingerprints, 32 cores). `--time` is 2.5 days anyway, because the cost scales
-with the task's row count and with the tree counts Optuna proposes, and the job
-is resumable if it still runs out. 32 cores rather than a whole node because one
-`hist` fit stops speeding up past ~8–16 threads and the trials run
-sequentially — parallel trials (`study.optimize(n_jobs=…)`) are not implemented.
+`calibrate_fast_models.py` is a legacy analysis tool for old artifacts. It is not
+a required pipeline stage; evaluation test labels must not fit deployment weights.
+`audit_fast_models.py` verifies frozen features and reports both complete-test
+and source-quality cohort metrics. Capacity/kernel comparisons are optional
+research diagnostics, not additional production entry points.
 
 ### `train_models.py` (legacy)
 

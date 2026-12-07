@@ -1,0 +1,41 @@
+# Frozen configuration for notebooks/fast_tack_v7.ipynb (XGBRanker surrogate).
+# Every judgment call that can move a result lives here. Fix it BEFORE any held-out
+# evaluation: the notebook records this file's sha256 and asserts it is unchanged at
+# evaluation time. test/test_ranking_grades.py checks it equals the dataclass defaults.
+
+# --- grouping --------------------------------------------------------------------------
+# Group key = paper + assay method + cell line + target gene + E3 + treatment time.
+# Groups are formed INSIDE each split, so no group (or pair) crosses train/validation/test.
+group_fields: [paper, assay, cell, gene, e3, time]
+paper_fallback: reference      # DOI, else the free-text Reference (TACKv2 has no DOI column)
+unknown_paper: bucket          # rows with neither: one reserved "unknown" key, never a real paper's
+fallback_merge: false          # merge groups without an informative pair into a coarser key
+fallback_fields: [assay, cell, gene, e3]   # coarse key: never the paper; skips unknown papers / unknown assays
+
+# --- relevance grades (fixed thresholds, never per-fold quantiles) ----------------------
+# pdc50 task: 0 inactive | 1: pDC50 [5,6) | 2: [6,7) | 3: [7,8) | 4: >= 8   (DC50 1 uM / 100 nM / 10 nM)
+pdc50_edges: [6.0, 7.0, 8.0]
+inactive_pdc50: 5.0            # pDC50 < 5 (DC50 > 10 uM) -> grade 0
+inactive_dmax: 20.0            # Dmax < 20 % -> grade 0 in every task
+demote_dmax: 50.0              # Dmax < 50 % demotes a pDC50 grade by one (never below 1)
+# dmax task: 0: <20 | 1: [20,50) | 2: [50,80) | 3: >= 80 %
+dmax_edges: [20.0, 50.0, 80.0]
+censored_adverse: lowest       # DC50 ">X" / Dmax "<X"  -> lowest grade (or: exclude)
+censored_favourable: value     # DC50 "<X" / Dmax ">X"  -> bound taken as a point (or: exclude)
+active_grade: {activity: 1, pdc50: 3, dmax: 3}   # "true active" for top-k enrichment
+
+# --- model -----------------------------------------------------------------------------
+objective: rank:pairwise       # or rank:ndcg
+group_weight: inv_sqrt_pairs   # per-group weight 1/sqrt(informative pairs), mean 1; or none
+n_estimators: 600
+early_stopping_rounds: 30
+inner_val_frac: 0.2            # share of TRAINING components held out (whole groups) to pick the round
+xgb_params: {max_depth: 4, eta: 0.05, subsample: 0.8, colsample_bytree: 0.8, min_child_weight: 1.0, reg_lambda: 1.0}
+
+# --- metrics ---------------------------------------------------------------------------
+min_group_size: 5              # NDCG / Spearman / enrichment only on groups with >= 5 compounds
+ndcg_k: 5
+topk_frac: 0.10
+delta_pdc50: 0.5               # sensitivity: pairs whose pDC50 differ by more than this
+n_boot: 2000
+seed: 42

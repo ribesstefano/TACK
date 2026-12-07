@@ -344,37 +344,28 @@ def serve(argv: Optional[List[str]] = None) -> None:
                         help="Hugging Face Hub repo id to load the ensemble from, "
                              "e.g. ailab-bio/TACK-FastEnsemble.")
     parser.add_argument("--task", action="append", dest="tasks",
-                        choices=["dmax", "pdc50", "activity"],
+                        choices=["dmax", "pdc50", "activity", "dmax_bin", "pdc50_bin"],
                         help="Task to serve; repeat for several. Each is loaded from the "
                              "subfolder of the same name, so the task name is the "
-                             "subfolder. Default: all three, which costs about 18%% more "
-                             "per request than one because they share a featurisation; "
-                             "name a single task if you only ever read one.")
+                             "subfolder. Default: all five. Tasks share one molecular "
+                             "featurisation but not a design matrix -- each bundle has "
+                             "its own fitted transformers -- so name only the tasks you "
+                             "read.")
     parser.add_argument("--context", default=None,
                         help="Default experimental context as a JSON file path or a literal "
-                             "JSON object, with keys poi_seq/e3_seq/cell_id/assay/assay_time. "
-                             "Lets clients post only SMILES, which is the normal arrangement "
+                             "JSON object, with keys poi/e3/cell/assay/time. Note e3 is the "
+                             "recruiter GENE SYMBOL (CRBN, VHL), not a sequence. Lets "
+                             "clients post only SMILES, which is the normal arrangement "
                              "for a generative run whose context never changes.")
-    context_source = parser.add_mutually_exclusive_group()
-    context_source.add_argument("--context-repo", default=None,
-                        help="Hub dataset repo or local directory holding the context "
-                             "embedding tables (default: ailab-bio/TACK-Context-Encoding). "
-                             "Its manifest records the protein embedding space the tables "
-                             "were built in, which is what keeps the design matrix the width "
-                             "the published ensembles expect. Cached files are reused.")
-    context_source.add_argument("--local-context", action="store_true",
-                        help="Read the context tables straight from TACKAI_CACHE with no "
-                             "network access, for an offline compute node. The cache must "
-                             "hold the manifest.json that names the tables, which a previous "
-                             "--context-repo run installs alongside them: the filenames carry "
-                             "each block's PCA width, so only the manifest says which table "
-                             "goes with which fit. The protein space then comes from "
-                             "--protein-space, and a wrong choice is what produces a "
-                             "feature-count mismatch.")
-    parser.add_argument("--protein-space", default=None, choices=["per_block", "combined"],
-                        help="POI/E3 embedding space, which fixes those blocks' widths. "
-                             "Normally inferred from the context manifest; set it explicitly "
-                             "only with --local-context, or to override the manifest.")
+    parser.add_argument("--revision", default=None,
+                        help="Pin the Hub repo to a revision, so a run is reproducible "
+                             "even after new bundles are published.")
+    parser.add_argument("--local-files-only", action="store_true",
+                        help="Never reach the network: load only what the Hub cache "
+                             "already holds. Compute nodes have no reliable outbound "
+                             "internet, so pre-fetch on a login node and pass this.")
+    parser.add_argument("--cache-dir", default=None,
+                        help="Hugging Face cache directory; defaults to HF_HOME.")
     parser.add_argument("--token", default=None,
                         help="Hugging Face token, for private repos. Prefer the HF_TOKEN "
                              "environment variable, which avoids the token reaching the "
@@ -413,19 +404,9 @@ def serve(argv: Optional[List[str]] = None) -> None:
     with _training_stack("serve", extra="serve"):
         import uvicorn
 
-        from tackai.fusion.context import DEFAULT_CONTEXT_REPO
-        from tackai.fusion.data import TASKS
+        from tackai.fast.data import TASKS
         from tackai.serve.app import create_app, load_service
         from tackai.serve.schemas import ContextSpec
-
-    # The published ensembles and the published context tables are a matched pair: the
-    # tables' manifest records the protein space the models were trained in. Defaulting
-    # to the bare local cache instead silently builds a narrower matrix, which xgboost
-    # then rejects on every request.
-    if args.local_context:
-        context_repo = None
-    else:
-        context_repo = args.context_repo or DEFAULT_CONTEXT_REPO
 
     tasks = args.tasks or list(TASKS)
     try:
@@ -433,12 +414,13 @@ def serve(argv: Optional[List[str]] = None) -> None:
             model=args.checkpoints_dir or args.repo_id,
             tasks=tasks,
             context=ContextSpec(**context) if context is not None else None,
-            context_repo=context_repo,
-            protein_space=args.protein_space,
             token=args.token,
+            revision=args.revision,
+            local_files_only=args.local_files_only,
+            cache_dir=args.cache_dir,
             n_workers=args.n_workers,
         )
-    except ValueError as e:
+    except (ValueError, TypeError) as e:
         # A layout or context mismatch: report it as a message, not a traceback, since
         # every one of them is fixed by a different flag rather than by a code change.
         raise SystemExit(f"tack serve: {e}") from e

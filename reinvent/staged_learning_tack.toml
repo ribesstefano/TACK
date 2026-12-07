@@ -105,7 +105,33 @@ name = "P(active)"
 weight = 1.0
 
 params.task = "activity"
-# params.key omitted -> "proba" for a classification task
+# params.key omitted -> "calibrated", the point prediction every task carries.
+# Keys are uniform across tasks now, so the old "activity returns proba, never mean"
+# trap is gone; leaving key unset is still the safer habit.
+
+# ---------------------------------------------------------------------------------
+# The two thresholded endpoints, recorded but NOT steering (weight = 0).
+#
+# `dmax_bin` is P(Dmax > 0.80) and `pdc50_bin` is P(pDC50 > 7.0), i.e. P(DC50 < 100
+# nM). Each is a thresholded view of a signal `Dmax`/`pDC50` already contribute, and
+# `activity` is the conjunction of both, so weighting any of them positively
+# multiply-counts one measurement. They ship at zero weight so a run records them --
+# a thresholded probability is what a medicinal chemist reads -- without the
+# objective double-paying for Dmax.
+#
+# Give these weight only if you also drop the corresponding regression endpoint.
+# ---------------------------------------------------------------------------------
+[[stage.scoring.component.TackDegradation.endpoint]]
+name = "P(Dmax > 80%)"
+weight = 0.0
+
+params.task = "dmax_bin"
+
+[[stage.scoring.component.TackDegradation.endpoint]]
+name = "P(DC50 < 100 nM)"
+weight = 0.0
+
+params.task = "pdc50_bin"
 
 # ---------------------------------------------------------------------------------
 # Dmax uncertainty, reported but not optimised (weight = 0). Worth logging: the

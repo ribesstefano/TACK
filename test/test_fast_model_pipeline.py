@@ -2,6 +2,7 @@
 import json
 from argparse import Namespace
 import sys
+import subprocess
 from pathlib import Path
 
 import numpy as np
@@ -16,9 +17,79 @@ from tackai.fusion.data import FusionData, make_targets
 from tackai.fusion.xgb_ensemble import XGBStackedEnsemble
 
 
+def test_fast_trainer_imports_without_legacy_deep_learning_dependencies():
+    """Run in a fresh process so prior tests cannot mask an accidental eager import."""
+    script = '''
+import importlib.abc
+import importlib.metadata
+import runpy
+import sys
+from pathlib import Path
+# Simulate absent optional packages even in the full training image. The Hub
+# checks installed distribution metadata before its optional torch import.
+installed_version = importlib.metadata.version
+def minimal_version(name):
+    if name in {'torch', 'lightning', 'pytorch-lightning', 'transformers', 'safetensors'}:
+        raise importlib.metadata.PackageNotFoundError(name)
+    return installed_version(name)
+importlib.metadata.version = minimal_version
+class BlockLegacy(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split('.')[0] in {'torch', 'lightning', 'pytorch_lightning', 'transformers'}:
+            raise AssertionError('Fast trainer imported ' + fullname)
+sys.meta_path.insert(0, BlockLegacy())
+import tackai.training as training
+from tackai.training.splitting import butina_clusters
+assert training.butina_clusters is butina_clusters
+assert 'butina_clusters' in dir(training)
+script = Path('scripts/training/train_fast_models.py')
+sys.argv = [str(script), '--help']
+runpy.run_path(str(script), run_name='__main__')
+'''
+    result = subprocess.run([sys.executable, "-c", script], cwd=Path(__file__).resolve().parents[1],
+                            capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    assert "--measurement-policy" in result.stdout
+
+
 def test_activity_uses_strict_100nm_threshold():
     labels = make_targets([90, 90, 90, 80, np.nan], [99, 100, 101, 10, 100])["activity"]
     np.testing.assert_array_equal(labels, [1, 0, 0, 0, 0])
+
+
+def test_exact_measurements_mask_bounds_and_keep_endpoint_times():
+    from tackai.fusion.data import prepare_measurements
+    raw = pd.DataFrame(dict(
+        SMILES=["CC"] * 6, DC50=[10., 10., 10., 10., 10., 10.],
+        Dmax=[90., 90., 90., 90., 90., 90.],
+        DC50_operator=[">", "=", "", "=", "~", "="],
+        Dmax_operator=["=", "=", "=", "=", "=", "="],
+        DC50_h=[4., 4., 4., 4., 4., np.nan], Dmax_h=[24., 24., 4., 4., 4., 24.],
+        DC50_Range_Min=[np.nan, np.nan, 5., 10., np.nan, np.nan]))
+    raw.attrs["name"] = "source"
+    original = raw.copy(deep=True)
+    clean = prepare_measurements(raw)
+    pd.testing.assert_frame_equal(raw, original)
+    assert clean.attrs["name"] == "source"
+    assert clean.attrs["measurement_quality"]["DC50_masked"] == 3
+    assert clean.attrs["measurement_quality"]["split_time_rows"] == 2
+    assert len(clean) == 8
+    paired = clean.DC50.notna() & clean.Dmax.notna()
+    assert paired.sum() == 1 and clean.loc[paired, "DC50_h"].iloc[0] == 4.
+    labels = make_targets(clean.Dmax, clean.DC50)["activity"]
+    assert (labels == 1.).sum() == 1  # only the valid, same-time pair is active
+    assert clean.loc[clean.DC50.isna(), "DC50_h"].isna().all()
+    pd.testing.assert_frame_equal(prepare_measurements(raw, "legacy"), raw)
+
+
+def test_exact_measurements_drop_invalid_points_without_clipping():
+    from tackai.fusion.data import prepare_measurements
+    raw = pd.DataFrame(dict(DC50=[0., -1., np.inf, 1.], Dmax=[120., -5., np.inf, 0.],
+                            DC50_h=[24.] * 4, Dmax_h=[24.] * 4))
+    clean = prepare_measurements(raw)
+    assert len(clean) == 1 and clean.Dmax.iloc[0] == 0.
+    with pytest.raises(ValueError, match="measurement policy"):
+        prepare_measurements(raw, "unsupported")
 
 
 def test_tuning_never_splits_scaffolds(monkeypatch):
@@ -79,11 +150,9 @@ def test_ensemble_restores_features_and_ignores_unlisted_models(fake_cache, tiny
     assert restored.target_name == "dmax"
     assert restored.load_data().dims == data.dims
     np.testing.assert_array_equal(restored.predict(X)["mean"], ensemble.predict(X)["mean"])
-    from tackai.serve.app import load_service
-    service = load_service(model=str(out), tasks=["dmax"])
-    assert service.data.dims == data.dims
-    with pytest.raises(ValueError, match="ensemble target"):
-        load_service(model=str(out), tasks=["pdc50"])
+    # The server used to be asserted here too. It serves TACKPredictor bundles only
+    # now, so an XGBStackedEnsemble directory is no longer a thing it can load; that
+    # half of the contract lives in test/test_serve.py.
 
 
 @pytest.mark.parametrize("external_test", [False, True])
@@ -182,6 +251,13 @@ def test_fixed_test_export_preserves_features_and_labels(fake_cache, tiny_csv, t
     import audit_fast_models as audit
 
     frame = pd.read_csv(tiny_csv)
+    frame["DC50_operator"] = "="
+    censored = next(i for i in range(0, len(frame), 3) if pd.notna(frame.loc[i, "DC50"]))
+    frame.loc[censored, "DC50_operator"] = ">"
+    frame.loc[censored, ["DC50", "Dmax", "DC50_h", "Dmax_h"]] = [10., 95., 24., 24.]
+    inactive = next(i for i in range(0, len(frame), 3) if i != censored)
+    frame.loc[inactive, "DC50_operator"] = ">"
+    frame.loc[inactive, ["DC50", "Dmax", "DC50_h", "Dmax_h"]] = [10., 50., 24., 24.]
     data = FusionData.from_csv([frame], cache=False)
     model = xgb.XGBRegressor(n_estimators=2, n_jobs=1).fit(data.X, np.zeros(len(data.X)))
     bundle = XGBStackedEnsemble([model])
@@ -208,6 +284,17 @@ def test_fixed_test_export_preserves_features_and_labels(fake_cache, tiny_csv, t
     assert manifest["n_rows"] == len(held_out)
     assert manifest["development_row_index"] == held_out.tolist()
     assert output.exists() and output.with_suffix(".json").exists()
+    # Recover source metadata without changing the numeric historical benchmark.
+    bundle.save_pretrained(run / "ensembles" / "pdc50")
+    record = json.loads((run / "provenance.json").read_text())
+    record["test_file"] = str(output)
+    (run / "provenance.json").write_text(json.dumps(record))
+    quality = audit.benchmark_quality(run, tmp_path / "quality")
+    assert quality.source_row_index.tolist() == held_out.tolist()
+    assert not quality.set_index("benchmark_row_id").loc[censored, "pdc50_point"]
+    assert not quality.set_index("benchmark_row_id").loc[censored, "activity_time_consistent"]
+    assert quality.set_index("benchmark_row_id").loc[inactive, "activity_time_consistent"]
+    assert hashlib.sha256(output.read_bytes()).hexdigest() == manifest["csv_sha256"]
 
 
 def test_hub_download_reads_only_the_requested_task_config(tmp_path, monkeypatch):
@@ -241,6 +328,29 @@ def test_hub_download_reads_only_the_requested_task_config(tmp_path, monkeypatch
     assert restored.target_name == "pdc50"
     assert restored.training_provenance == bundle.training_provenance
     np.testing.assert_array_equal(restored.predict(X)["mean"], bundle.predict(X)["mean"])
+
+
+def test_quality_breakdown_joins_prediction_rows_by_identity():
+    from audit_fast_models import quality_scores
+    quality = pd.DataFrame(dict(benchmark_row_id=[10, 20, 30, 40],
+                                pdc50_time_consistent=[True, False, True, False]))
+    row_ids, y = np.array([30, 10, 20, 40]), np.array([4., 1., 3., 2.])
+    prediction = {"model": np.array([4., 1., 4., 4.])}
+    scores = quality_scores(quality, row_ids, y, prediction, "pdc50").set_index("stratum")
+    assert scores.loc["point_and_consistent_time", "rmse"] == 0.
+    assert scores.loc["other", "rmse"] == pytest.approx(np.sqrt(2.5))
+    with pytest.raises(KeyError):
+        quality_scores(quality, np.array([30, 10, 20, 99]), y, prediction, "pdc50")
+
+
+def test_activity_quality_breakdown_preserves_probability_metrics():
+    from audit_fast_models import quality_scores
+    quality = pd.DataFrame(dict(benchmark_row_id=[10, 20, 30, 40],
+                                activity_time_consistent=[True, False, True, False]))
+    scores = quality_scores(quality, np.array([30, 10, 20, 40]), np.array([1., 0., 1., 0.]),
+                            {"model": np.array([.8, .1, .6, .5])}, "activity").set_index("stratum")
+    assert scores.loc["point_and_consistent_time", "roc_auc"] == 1.
+    assert scores.loc["point_and_consistent_time", "brier"] == pytest.approx(.025)
 
 
 def test_capacity_selection_keeps_outer_validation_and_test_out_of_training(tmp_path, monkeypatch):

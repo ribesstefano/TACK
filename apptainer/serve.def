@@ -1,0 +1,132 @@
+Bootstrap: docker
+From: ubuntu:22.04
+
+# `serve` extra: the `tack serve` HTTP surrogate server in tackai/serve/, which
+# lets a client in another environment (REINVENT, TACKOS) score molecules over
+# localhost instead of importing the model. See REINVENT_GUIDELINES.md for the
+# normative server spec and reinvent/README.md for the client side.
+#
+# Deliberately base + `serve` and nothing else, mirroring the comment on the
+# extra in pyproject.toml: the server runs the torch-free path (FusionData +
+# XGBStackedEnsemble), so this image never drags torch in. That is the point --
+# it is the smallest image that can host the reward endpoints, and it keeps the
+# scikit-learn<1.8 ceiling (TACK's pickled sklearn pipelines were fitted with
+# <1.8; on 1.8+ scoring dies with "'SimpleImputer' object has no attribute
+# '_fill_dtype'") inside one small image instead of the trainer's.
+
+%files
+    pyproject.toml /opt/repo/pyproject.toml
+    uv.lock /opt/repo/uv.lock
+    README.md /opt/repo/README.md
+    LICENSE /opt/repo/LICENSE
+    tackai /opt/repo/tackai
+    tack_dataset /opt/repo/tack_dataset
+    configs /opt/repo/configs
+    # Holds example_context.json (the fixed biological context --context takes)
+    # and the REINVENT client/component.
+    reinvent /opt/repo/reinvent
+
+%post
+    set -eux
+    export DEBIAN_FRONTEND=noninteractive
+    # See inference.def for why APT::Sandbox::User=root is needed in a rootless
+    # build with no /etc/subuid mapping.
+    APT_OPTS="-o APT::Sandbox::User=root"
+    apt-get $APT_OPTS update
+    apt-get $APT_OPTS install -y --no-install-recommends \
+        ca-certificates curl git build-essential \
+        libxrender1 libxext6 libsm6 libgomp1
+    rm -rf /var/lib/apt/lists/*
+
+    curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/opt/uv-bin sh
+    export PATH="/opt/uv-bin:${PATH}"
+    uv python install 3.12
+
+    export UV_CACHE_DIR=/opt/uv-cache
+    export UV_PROJECT_ENVIRONMENT=/opt/venv
+    export UV_LINK_MODE=copy
+    cd /opt/repo
+    # Install only the dependency versions recorded in the committed lock.
+    uv sync --frozen --extra serve
+    rm -rf /opt/uv-cache
+
+%environment
+    export VIRTUAL_ENV=/opt/venv
+    export PATH=/opt/uv-bin:/opt/venv/bin:${PATH}
+    export UV_PROJECT_ENVIRONMENT=/opt/venv
+    # Requests are serialised by a threading.Lock inside the server, so scale
+    # with batch size, not threads; one OMP thread also keeps xgboost from
+    # oversubscribing a shared node. `tack serve` sets this itself before
+    # importing xgboost, but set it here too for anything else run in the image.
+    export OMP_NUM_THREADS=${OMP_NUM_THREADS:-1}
+
+%runscript
+    cd /opt/repo
+    exec python "$@"
+
+%apprun serve
+    cd /opt/repo
+    # `tack serve` is a console script; `python -m tackai.serve` fails (the
+    # package has no __main__).
+    exec tack serve "$@"
+
+%apprun tack
+    cd /opt/repo
+    exec tack "$@"
+
+%test
+    /opt/venv/bin/python -c "import rdkit, xgboost, sklearn, fastapi, uvicorn; print('serve deps OK')"
+    # Importing the app module is what distinguishes this image from
+    # inference.sif; fail the build rather than at the first request.
+    /opt/venv/bin/python -c "import tackai.serve; print('tackai.serve OK')"
+    /opt/venv/bin/python -c "import sklearn; v=sklearn.__version__; assert tuple(map(int, v.split('.')[:2])) < (1, 8), f'scikit-learn {v} breaks the pickled ensembles'; print('sklearn', v, 'OK')"
+    test -x /opt/venv/bin/tack || { echo "missing tack console script"; exit 1; }
+
+%labels
+    profile serve
+    pyproject_extra serve
+
+%help
+    Serve profile: the `tack serve` HTTP surrogate server (fusion ensembles
+    dmax / pdc50 / activity). Base dependencies + `serve` only -- no torch, no
+    training stack.
+
+    Build (from the repo root; needs internet, so the login node):
+        apptainer build --ignore-fakeroot-command \
+            apptainer/serve.sif apptainer/serve.def
+
+    Start it. Loading 75 models takes ~40-60 s; bind stays on 127.0.0.1
+    because there is NO AUTHENTICATION -- never expose 0.0.0.0 on a shared
+    node:
+        apptainer exec $(bash apptainer/bind_live_repo.sh) \
+            --bind /proj/berzelius-2026-62/users/x_steri/TACKOS-top/cache/TACK:/cache \
+            --env TACKAI_CACHE=/cache --env HF_TOKEN="$HF_TOKEN" \
+            apptainer/serve.sif tack serve \
+            --repo-id ailab-bio/TACK-Fast-Ensemble \
+            --context reinvent/example_context.json --port 8777
+
+    Keep that context JSON OUT of the ensemble directory: XGBStackedEnsemble
+    treats every .json but config.json as a model file.
+
+    On Berzelius the context-encoding tables are fetched from
+    --context-repo ailab-bio/TACK-Context-Encoding over the network (the local
+    cache/TACK is empty, and since 2026-11-04 --local-context also needs a
+    manifest.json there, which a --context-repo run installs). So the first
+    start must happen on the login node -- compute nodes have no reliable
+    outbound internet. ailab-bio/* is private: pass HF_TOKEN.
+
+    Endpoints: /health, /info, /predict, /predict/records, /docs. One request
+    per population, not per molecule; an unparseable SMILES comes back as null
+    in place so responses stay aligned with requests. `activity` returns
+    `proba`, never `mean` -- do not pin a key for it.
+
+    In a Slurm job, run the server in the background on the same node as the
+    trainer and let it pick its own port:
+        apptainer exec ... apptainer/serve.sif tack serve ... \
+            --port 0 --port-file "$TMPDIR/tack-$SLURM_JOB_ID.port" &
+        trap 'kill %1; rm -f "$TMPDIR/tack-$SLURM_JOB_ID.port"' EXIT
+    Wait on /health before launching the trainer. A kill -9 leaves the port
+    file behind, so a client can connect-refuse against a dead server -- hence
+    the trap.
+
+    See apptainer/README.md and REINVENT_GUIDELINES.md.

@@ -1,72 +1,41 @@
+"""Training entry points, imported only when their public names are requested.
+
+Importing the RDKit splitting helpers does not initialize Lightning, torch or
+Optuna's global logging. Legacy ``from tackai.training import ...`` callers keep
+the same public functions; each is cached after its first access.
 """
-Training utilities for PROTAC degradation prediction models.
 
-The implementation is split across focused modules:
+_LAZY = {
+    "gradient_gaussian_nll": "xgboost_models",
+    "train_xgboost": "xgboost_models",
+    "tune_xgboost_hyperparameters": "xgboost_models",
+    "train_lightning_model": "lightning_models",
+    "tune_lightning_hyperparameters": "lightning_models",
+    "create_cv_splits": "cross_validation",
+    "run_cv_experiment": "cross_validation",
+    "save_data_module": "persistence",
+    "load_data_module_state": "persistence",
+    "save_predictions": "persistence",
+    "collect_predictions": "persistence",
+    "combined_predictions_path": "persistence",
+    "fold_predictions_exist": "persistence",
+    "assign_group_column": "splitting",
+    "assign_held_out_column": "splitting",
+    "bemis_murcko_clusters": "splitting",
+    "butina_clusters": "splitting",
+    "maxmin_held_out_mask": "splitting",
+}
+__all__ = list(_LAZY)
 
-- ``xgboost_models``: XGBoost training and Optuna tuning.
-- ``lightning_models``: MLP / BERT (PyTorch Lightning) training and tuning.
-- ``cross_validation``: repeated k-fold splitting and the nested CV orchestrator.
-- ``persistence``: data-module and prediction-output serialization.
 
-The public API is re-exported here so that ``from tackai.training import ...``
-keeps working as before.
-"""
-import logging
-import warnings
+def __getattr__(name: str):
+    if name not in _LAZY:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from importlib import import_module
+    value = getattr(import_module(f"tackai.training.{_LAZY[name]}"), name)
+    globals()[name] = value
+    return value
 
-import optuna
 
-from tackai.training.xgboost_models import (
-    gradient_gaussian_nll,
-    train_xgboost,
-    tune_xgboost_hyperparameters,
-)
-from tackai.training.lightning_models import (
-    train_lightning_model,
-    tune_lightning_hyperparameters,
-)
-from tackai.training.cross_validation import (
-    create_cv_splits,
-    run_cv_experiment,
-)
-from tackai.training.persistence import (
-    save_data_module,
-    load_data_module_state,
-    save_predictions,
-    collect_predictions,
-    combined_predictions_path,
-    fold_predictions_exist,
-)
-from tackai.training.splitting import (
-    assign_group_column,
-    assign_held_out_column,
-    bemis_murcko_clusters,
-    butina_clusters,
-    maxmin_held_out_mask,
-)
-
-# Suppress Optuna warnings
-warnings.filterwarnings("ignore")
-optuna.logging.disable_default_handler()
-logging.getLogger("optuna").setLevel(logging.CRITICAL)
-
-__all__ = [
-    "gradient_gaussian_nll",
-    "train_xgboost",
-    "tune_xgboost_hyperparameters",
-    "train_lightning_model",
-    "tune_lightning_hyperparameters",
-    "create_cv_splits",
-    "run_cv_experiment",
-    "save_data_module",
-    "load_data_module_state",
-    "save_predictions",
-    "collect_predictions",
-    "combined_predictions_path",
-    "fold_predictions_exist",
-    "assign_group_column",
-    "assign_held_out_column",
-    "bemis_murcko_clusters",
-    "butina_clusters",
-    "maxmin_held_out_mask",
-]
+def __dir__():
+    return sorted(set(globals()) | set(__all__))

@@ -1,0 +1,139 @@
+Bootstrap: docker
+From: ubuntu:22.04
+
+# `gp` + `training` + `dev` extras: the full legacy Hydra pipeline
+# (`tack train` / `tack predict` / `tack collect` / `tack evaluate`, 5x5 nested
+# CV over xgboost/mlp/bert), the torch-backed fusion surrogates
+# (`tackai.fusion.gp`, `tackai.fusion.ensemble`), the tack_dataset/ curation
+# scripts, and plots/notebooks/pytest.
+#
+# The CUDA runtime comes from the torch/xgboost PyPI wheels themselves; an
+# nvidia/cuda:* base would be dead weight. All the host provides is the driver,
+# which Apptainer's --nv bind-mounts in at run time. GPU work therefore needs
+# both --nv AND a real allocation: --nv alone does nothing on a login node
+# whose GPU is compute_mode=Prohibited.
+
+%files
+    pyproject.toml /opt/repo/pyproject.toml
+    uv.lock /opt/repo/uv.lock
+    README.md /opt/repo/README.md
+    LICENSE /opt/repo/LICENSE
+    tackai /opt/repo/tackai
+    tack_dataset /opt/repo/tack_dataset
+    protac_stan /opt/repo/protac_stan
+    configs /opt/repo/configs
+    scripts /opt/repo/scripts
+    test /opt/repo/test
+
+%post
+    set -eux
+    export DEBIAN_FRONTEND=noninteractive
+    # See inference.def for why APT::Sandbox::User=root is needed in a rootless
+    # build with no /etc/subuid mapping.
+    APT_OPTS="-o APT::Sandbox::User=root"
+    apt-get $APT_OPTS update
+    apt-get $APT_OPTS install -y --no-install-recommends \
+        ca-certificates curl git build-essential \
+        libxrender1 libxext6 libsm6 libgomp1
+    rm -rf /var/lib/apt/lists/*
+
+    curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/opt/uv-bin sh
+    export PATH="/opt/uv-bin:${PATH}"
+    uv python install 3.12
+
+    export UV_CACHE_DIR=/opt/uv-cache
+    export UV_PROJECT_ENVIRONMENT=/opt/venv
+    export UV_LINK_MODE=copy
+    cd /opt/repo
+    # Install only the dependency versions recorded in the committed lock.
+    # `gp` only adds torch, which `training` pulls in anyway -- listed so the
+    # image matches the documented profile rather than relying on that overlap.
+    uv sync --frozen --extra gp --extra training --extra dev
+    rm -rf /opt/uv-cache
+
+%environment
+    export VIRTUAL_ENV=/opt/venv
+    export PATH=/opt/uv-bin:/opt/venv/bin:${PATH}
+    export UV_PROJECT_ENVIRONMENT=/opt/venv
+    # torch and xgboost bundle separate libomp copies and segfault together
+    # when both land in one process, so this must be set BEFORE either import.
+    # Training that wants real CPU parallelism should override it explicitly
+    # (--env OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK) and watch for that segfault.
+    export OMP_NUM_THREADS=${OMP_NUM_THREADS:-1}
+
+%runscript
+    cd /opt/repo
+    exec python "$@"
+
+%apprun tack
+    cd /opt/repo
+    exec tack "$@"
+
+%apprun train
+    cd /opt/repo
+    # Hydra key=value overrides, not flags: tack train model=xgboost data=fp
+    # task=dmax group=scaffold
+    exec tack train "$@"
+
+%apprun evaluate
+    cd /opt/repo
+    exec tack evaluate "$@"
+
+%apprun pytest
+    cd /opt/repo
+    exec pytest "$@"
+
+%apprun notebook
+    cd /opt/repo
+    exec jupyter lab --no-browser --ip=0.0.0.0 --port="${JUPYTER_PORT:-8888}" \
+        --notebook-dir=/opt/repo "$@"
+
+%test
+    /opt/venv/bin/python -c "import torch, lightning, transformers, optuna, hydra, rdkit, xgboost; print('training imports OK')"
+    /opt/venv/bin/python -c "from rdkit.Chem import Draw; print('rdkit Draw OK')"
+    # laplace-torch imports curvlinops._base, removed in curvlinops>=3.0 --
+    # the reason curvlinops-for-pytorch is pinned to 2.0.1. Fail here if a
+    # re-resolution breaks that pair.
+    /opt/venv/bin/python -c "import laplace, curvlinops; print('laplace/curvlinops OK')"
+    /opt/venv/bin/python -c "from tackai.fusion.gp import GPInteraction; print('fusion.gp OK')"
+    test -x /opt/venv/bin/tack || { echo "missing tack console script"; exit 1; }
+
+%labels
+    profile training
+    pyproject_extra gp training dev
+
+%help
+    Training profile: the legacy Hydra `tack train`/`evaluate` pipeline, the
+    torch-backed fusion surrogates, tack_dataset curation, plots and notebooks.
+
+    Build (from the repo root; needs internet, so the login node, never a
+    Slurm job):
+        apptainer build --ignore-fakeroot-command \
+            apptainer/training.sif apptainer/training.def
+
+    Train one config on a Berzelius GPU job. Note the compute account differs
+    from the storage project:
+        srun -A berzelius-2026-299 -p berzelius --gpus=1 --cpus-per-task=16 \
+            apptainer exec --nv $(bash apptainer/bind_live_repo.sh) \
+            --bind /proj/berzelius-2026-62/users/x_steri/TACKOS-top/cache/TACK:/cache \
+            --env TACKAI_CACHE=/cache --env HF_TOKEN="$HF_TOKEN" \
+            apptainer/training.sif tack train \
+            model=xgboost data=fp task=dmax group=scaffold
+
+    Sweeps are a shell loop over `tack train`: it uses the Hydra compose API,
+    not the multirun launcher, whatever configs/train.yaml's header says.
+
+    Data prep, feature caching and Optuna study creation are CPU-only and fine
+    without --nv/--gpus. Only .fit() needs the GPU -- and xgboost's wheel
+    probes for one even under device='cpu', so .fit() fails outright on a host
+    with compute_mode=Prohibited.
+
+    Pre-fetch the dataset and any Hub weights on the login node: compute nodes
+    have no reliable outbound internet, and ailab-bio/* is private (pass
+    HF_TOKEN; .env is a dotfile and is not bind-mounted). Point HF_HOME at the
+    shared cache too -- $HOME is over quota, and huggingface_hub downgrades a
+    full disk to a UserWarning and carries on, so a from_pretrained can appear
+    to hang or half-load silently.
+
+    Other apps: --app tack, --app evaluate, --app pytest, --app notebook (see
+    apptainer/README.md, "Developing against a container").

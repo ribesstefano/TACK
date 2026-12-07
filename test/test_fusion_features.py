@@ -3,14 +3,25 @@ import numpy as np
 import pytest
 
 from fusion_fixtures import SMILES
-from tackai.fusion.mol_encoder import DESCRIPTOR_NAMES, FP_SIZE, MolEncoder
+from tackai.fusion.mol_encoder import DESCRIPTOR_NAMES, FP_SIZE, N_DESC, MolEncoder
+
+
+def test_descriptor_count_is_pinned():
+    """RDKit ships 217 descriptors; ``fr_Ar_NH`` duplicates ``fr_Nhpyrrole`` and is dropped.
+
+    The one explicit number in this module, so an RDKit upgrade that adds or removes a
+    descriptor fails here — where the cause is obvious — instead of as a width mismatch
+    inside a server or a feature-shape error against a published ensemble.
+    """
+    assert len(DESCRIPTOR_NAMES) == N_DESC == 216
+    assert "fr_Ar_NH" not in DESCRIPTOR_NAMES and "fr_Nhpyrrole" in DESCRIPTOR_NAMES
 
 
 def test_shapes_and_dtypes():
     fp, desc, ok = MolEncoder().featurize(SMILES)
     assert fp.shape == (len(SMILES), FP_SIZE) and fp.dtype == np.float32
-    assert desc.shape == (len(SMILES), 217) and desc.dtype == np.float32
-    assert ok.all() and len(DESCRIPTOR_NAMES) == 217
+    assert desc.shape == (len(SMILES), N_DESC) and desc.dtype == np.float32
+    assert ok.all()
 
 
 def test_fingerprint_is_binary():
@@ -26,7 +37,7 @@ def test_invalid_smiles_does_not_raise_and_is_flagged():  # Review Focus 2
 
 def test_empty_input_returns_empty_arrays():  # Review Focus 5
     fp, desc, ok = MolEncoder().featurize([])
-    assert fp.shape == (0, FP_SIZE) and desc.shape == (0, 217) and ok.shape == (0,)
+    assert fp.shape == (0, FP_SIZE) and desc.shape == (0, N_DESC) and ok.shape == (0,)
 
 
 def test_duplicates_are_computed_once_and_cached_across_calls():
@@ -60,9 +71,15 @@ def test_bit_exact_with_tackai_mol_embedding(tmp_path):
                           cache_dir=str(tmp_path)).transform(SMILES[:3])
     fp, desc, ok = MolEncoder().featurize(SMILES[:3])
     assert ok.all()
+    # MolEmbedding emits all 217 of RDKit's descriptors; MolEncoder drops the duplicate
+    # `fr_Ar_NH`. Align the reference by name rather than by position, so the comparison is
+    # between the same quantities instead of silently off by one column.
+    from rdkit.Chem import Descriptors
+    legacy_names = [name for name, _ in Descriptors._descList]
+    keep = [legacy_names.index(name) for name in DESCRIPTOR_NAMES]
     for i, s in enumerate(SMILES[:3]):
         assert np.array_equal(fp[i], fp_ref[s])
-        assert np.allclose(desc[i], de_ref[s], rtol=0, atol=0)
+        assert np.allclose(desc[i], de_ref[s][keep], rtol=0, atol=0)
 
 
 def test_process_pool_gives_the_same_values():

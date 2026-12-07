@@ -186,7 +186,7 @@ def predict_single(smiles: str, poi_label: str, poi_paste: str, e3_label: str,
          f"{dc50_nM(pdc50['mean'][0]):,.1f}",
          "—",
          "—"),
-        ("P(active): Dmax > 0.80 and DC50 < 1 µM",
+        ("P(active): Dmax > 0.80 and DC50 < 100 nM",
          f"{activity['proba'][0]:.2f}",
          f"{activity['entropy_total'][0]:.2f} nats entropy",
          "—"),
@@ -359,7 +359,7 @@ ABOUT = f"""
 | --- | --- | --- |
 | `dmax` | fraction in [0, 1] | maximum degradation achieved |
 | `pdc50` | −log₁₀(DC50 / M) | potency; 9.0 means DC50 = 1 nM |
-| `activity` | probability | P(Dmax > 0.80 **and** DC50 < 1 µM) |
+| `activity` | probability | P(Dmax > 0.80 **and** DC50 < 100 nM) |
 
 Each prediction carries two uncertainties that are reported together as `±`: an
 **aleatoric** part the ensemble members agree on, and an **epistemic** part that is their

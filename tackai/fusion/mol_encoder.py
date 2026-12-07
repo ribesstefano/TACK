@@ -18,21 +18,23 @@ from tackai.chem_utils import canonicalize_smiles
 
 RDLogger.DisableLog("rdApp.*")
 
-# Morgan geometry every fusion component defaults to: radius 2, 4096 bits, chirality always
+# Morgan geometry every fusion component defaults to: radius 2, 512 bits, chirality always
 # included (see _featurize_chunk). It is the models' input space, so changing these numbers
-# invalidates every ensemble fitted at the previous ones -- they were radius 16 / 1024 bits
-# until 2026-11-06. A width mismatch is caught, not silent: tackai.serve._check_layout
+# invalidates every ensemble fitted at the previous ones -- earlier runs used radius 16 / 1024
+# bits, then radius 2 / 4096, then radius 8 / 2024, before 512 / 2 became the one default on
+# 2026-12-07. Which is why geometry is read from a bundle's own config, never from these
+# constants. A width mismatch is caught, not silent: tackai.serve._check_layout
 # refuses to start a server whose design matrix is not the width the members report in
 # n_features_in_, and FusionEnsemble records the geometry in its manifest and restores it.
 FP_RADIUS = 2
-FP_SIZE = 4096
+FP_SIZE = 512
 # NOTE: "fr_Nhpyrrole" and "fr_Ar_NH" are actually the same, so we drop one
 DESCRIPTOR_NAMES: List[str] = [name for name, _ in Descriptors._descList if name != "fr_Ar_NH"]
 N_DESC = len(DESCRIPTOR_NAMES)
 #: The molecular blocks of the design matrix, in column order.
 MOL_BLOCKS = ("fingerprint", "descriptors")
 SENTINEL = -1.0          # tackai's stand-in for a descriptor it cannot compute
-DESC_LIMIT = 1e20        # above this magnitude a descriptor becomes the sentinel
+DESC_LIMIT = 1e10        # above this magnitude a descriptor becomes the sentinel
 
 
 def _select_descriptors(names: Optional[Sequence[str]]) -> List[Tuple[str, Callable]]:
