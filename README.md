@@ -24,87 +24,156 @@ of pre-trained models.
 
 ## Quick start
 
-The **fast ensembles** are the default way to run TACK: gradient-boosted ensembles over a
-fused molecular + context design matrix. CPU only, no `torch`, milliseconds per molecule, and
-molecules are featurised on the fly so unseen compounds can be scored.
+The **fast surrogates** are the default way to run TACK: one `TACKPredictor` bundle per
+task, pooling an ensemble of cross-validation fold models over a molecular + context design
+matrix. CPU only, no `torch`, milliseconds per molecule, and molecules are featurised on the
+fly so unseen compounds can be scored.
+
+A bundle is self-contained — it carries its own fitted context transformers *and* its own
+cell-line embedding table — so scoring needs no `TACKAI_CACHE`, no separate context
+repository and no Hugging Face token.
 
 ```bash
 git clone https://github.com/ribesstefano/TACK.git && cd TACK
-uv venv --python 3.13 && source .venv/bin/activate
+uv venv --python 3.12 && source .venv/bin/activate
 uv pip install -e .
 ```
 
 ```python
-from tackai.fusion import FusionData, XGBStackedEnsemble
+from tackai.fast.model import TACKPredictor
 
-context_encoder = FusionData.from_pretrained("ailab-bio/TACK-Context-Encoding")
-model = XGBStackedEnsemble.from_pretrained("ailab-bio/TACK-Fast-Ensemble", subfolder="dmax")
+model = TACKPredictor.from_pretrained("ailab-bio/TACK-Fast-Ensemble", subfolder="dmax")
 
-X = context_encoder.transform([{
-    "smiles": "N#Cc1cccc(-c2ccc(=O)n(Cc3cccc(-c4ncc(OCC5CCN(CCCCC(=O)Nc6cccc7c6C(=O)N(C6CCC(=O)NC6=O)C7=O)CC5)cn4)c3)n2)c1",
-    "poi_seq": "MKAPAVLAPGILVLLFTLVQRSNG...",  # target protein, full sequence
-    "e3_seq": "MAGEGDQQDAAHNMGNHLPLLPAE...",   # E3 ligase, full sequence
-    "cell_id": "CVCL_0333",                    # Cellosaurus accession
-    "assay": "western blot",
-    "assay_time": 72.0,                        # hours
-}])
-
-model.predict(X)  # {'mean': ..., 'std': ..., 'std_noise': ..., 'std_disagreement': ...}
+model.predict(
+    ["N#Cc1cccc(-c2ccc(=O)n(Cc3cccc(-c4ncc(OCC5CCN(CCCCC(=O)Nc6cccc7c6C(=O)N(C6CCC(=O)NC6=O)C7=O)CC5)cn4)c3)n2)c1"],
+    context={
+        "poi": "MSAESGPGTRLRNLPVMGDGLETSQMSTTQAQAQ...",  # target, FULL sequence
+        "e3": "CRBN",        # recruiter GENE SYMBOL, not a sequence; case-sensitive
+        "cell": "CVCL_0030",  # Cellosaurus accession; must be in model.cell_embeddings
+        "assay": "western blot",
+        "time": 24.0,         # hours
+    },
+    return_members=True,
+)
+# {'dmax': {'raw': ..., 'calibrated': ..., 'mean': ..., 'median': ..., 'std': ...,
+#           'weighted_mean': ..., 'weighted_median': ..., 'weighted_std': ...}}
 ```
 
-| Task | `subfolder` | Output | Meaning |
+| Task | `subfolder` | Type | Meaning |
 |---|---|---|---|
-| Max degradation | `dmax` | `mean` ∈ [0, 1] | Dmax as a fraction |
-| Potency | `pdc50` | `mean` | −log₁₀(DC50 / M); 9.0 = 1 nM |
-| Activity | `activity` | `proba` ∈ [0, 1] | P(Dmax > 80% and DC50 < 100 nM) |
+| Max degradation | `dmax` | regression | Dmax as a fraction ∈ [0, 1] |
+| Potency | `pdc50` | regression | −log₁₀(DC50 / M); 9.0 = 1 nM |
+| Activity | `activity` | classification | P(Dmax > 80% **and** DC50 < 100 nM) |
+| Degradation reached | `dmax_bin` | classification | P(Dmax > 80%) |
+| Potency reached | `pdc50_bin` | classification | P(DC50 < 100 nM) |
 
-Every prediction carries its own error bar, split into model noise and ensemble disagreement.
-`FusionData.help()` and `XGBStackedEnsemble.help(show_extras=True)` describe the accepted
-record fields, the cached vocabularies and every output key.
+**Every task returns the same eight keys**, so no key has to be special-cased per task:
+`calibrated` is the recommended point prediction, `raw` the pooled prediction before
+calibration, `mean`/`median`/`std` are unweighted over every stored member, and the
+`weighted_*` trio uses the selection weights (`raw` and `weighted_mean` coincide by
+construction). Drop `return_members=True` to get just the calibrated array per task.
+
+Each molecule is scored by one request, not one per molecule: pass the whole population and
+a shared `context`, and the context blocks are encoded once and reused.
 
 **Tutorial:** [`notebooks/fast_TACK_models_tutorial.ipynb`](notebooks/fast_TACK_models_tutorial.ipynb)
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ribesstefano/TACK/blob/fast-surrogates/notebooks/fast_TACK_models_tutorial.ipynb)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ribesstefano/TACK/blob/main/notebooks/fast_TACK_models_tutorial.ipynb)
+
+### Scoring from another environment
+
+`tack serve` hosts the bundles over HTTP, so a client that pins its own `torch`/`rdkit` —
+REINVENT4, for instance — can score molecules without co-installing `tackai`:
+
+```bash
+tack serve --repo-id ailab-bio/TACK-Fast-Ensemble \
+    --context reinvent/example_context.json --port 8777   # all five tasks
+```
+
+`/health`, `/info`, `/predict`, `/predict/records` and `/docs`. One process, one model,
+requests serialised — **scale with batch size, not concurrency**. An unparseable SMILES
+comes back as `null` in place, so a response stays aligned with the population that produced
+it. The bind stays on `127.0.0.1` because there is no authentication. See
+[`reinvent/README.md`](reinvent/README.md) for the worked scoring component.
 
 ### Install options
 
 | Command | Adds |
 |---|---|
-| `uv pip install -e .` | fast ensembles — `FusionData` + `XGBStackedEnsemble`, no `torch` |
-| `uv pip install -e ".[training]"` | the legacy pipeline and the dataset curation scripts |
+| `uv pip install -e .` | the fast surrogates — `TACKPredictor`, no `torch` |
+| `uv pip install -e ".[serve]"` | `tack serve`, the HTTP inference server |
+| `uv pip install -e ".[training]"` | the legacy paper pipeline and the dataset curation scripts |
 | `uv pip install -e ".[dev]"` | plotting, notebooks, `pytest` |
-<!-- | `uv pip install -e ".[gp]"` | the GP surrogate (`FusionEnsemble`, `GPInteraction`) — needs `torch` | -->
 
-Pre-computed context_encoder embeddings land in `TACKAI_CACHE` (copy `.env.example` to `.env` to set
-it; default `~/.cache/tackai/`). On macOS, export `OMP_NUM_THREADS=1` before importing —
-`torch` and `xgboost` bundle separate `libomp` copies and segfault when both run
-multi-threaded in one process.
+Scoring a published bundle needs no cache. `TACKAI_CACHE` is still where the context
+embedding tables live for *training* a new surrogate and for the legacy pipeline (copy
+`.env.example` to `.env` to set it; default `~/.cache/tackai/`).
 
-## Limitations of the fast ensembles
+Export `OMP_NUM_THREADS=1` before importing anywhere `torch` and `xgboost` land in one
+process — they bundle separate `libomp` copies and segfault together. `tack serve` and the
+scripts already do this.
 
-Please be aware of the following caveats when using the fast ensembles:
+`scikit-learn` is capped below 1.8: members pickled by an earlier version load on 1.8+ and
+then fail at *scoring* time, so a mismatch surfaces as a broken prediction rather than a
+broken import.
 
-- **The context_encoder vocabularies are closed.** POI (protein of interest) and E3 blocks are keyed by the *exact* full
-  amino-acid sequence, and an unseen sequence raises an error. A cell line must be a known Cellosaurus accession (blank falls back to *unknown*, an unrecognised accession raises). The assay vocabulary is
-  closed; anything outside it falls back to *unknown* with a warning.
-- **Predicitng outside the training domain is risky.** The model was trained on a limited set of POIs, E3 ligases, cell lines and assays, and the training set is heavily biased towards AR, BRD4, VHL and CRBN. Predictions for other targets or contexts might be unreliable. To register a new sequence embedding, i.e., 640-d ESM-2 embedding, use: `context_encoder.encoder.register_sequence()`. 
-- **No check of PROTAC SMILES.** The model accepts any new PROTAC molecule, but does not check that the SMILES is a valid PROTAC-like structure. The training set is mostly bivalent molecules with a linker, but the model will happily "score" any small molecule resulting in a meaningless prediction.
+## Limitations of the fast surrogates
+
+Please be aware of the following caveats when using the fast surrogates:
+
+- **Nothing raises on an out-of-domain context.** This is the most important caveat. The
+  `e3` and `cell` vocabularies are closed, and a value outside them encodes as an
+  **all-zero block** rather than an error; an unrecognised assay falls back to a catch-all
+  category; an unseen POI sequence is simply TF-IDF encoded like any other. Every one of
+  those still returns a confident-looking number. Read the vocabularies off the bundle
+  (`model.transformers_["e3"].categories_[0]`, `model.cell_embeddings`) and check your
+  context against them — the model will not do it for you.
+- **`e3` is a gene symbol, not a sequence**, and it is case-sensitive: `CRBN` and `Crbn` are
+  cereblon in two *different species*, because nomenclature capitalises human symbols and
+  title-cases rodent ones. Passing an amino-acid sequence here encodes as all-zeros.
+- **Predicting outside the training domain is risky.** The training set covers a limited
+  range of POIs, E3 ligases, cell lines and assays, and is heavily biased towards AR, BRD4,
+  VHL and CRBN. Predictions for other targets or contexts may be unreliable.
+- **No check that the molecule is a PROTAC.** Any parseable SMILES is scored. The training
+  set is mostly bivalent molecules with a linker, but the model will happily return a number
+  for an unrelated small molecule, and that number is meaningless.
 - **Thresholds are fixed.** `activity` means Dmax > 80% *and* pDC50 > 7 (DC50 < 100 nM),
-  hard-coded as `DMAX_THR`/`PDC50_THR` in `tackai.fusion.data`. Ensembles trained against the
+  as `DMAX_THR`/`PDC50_THR`, importable from `tackai.fast.data`. Models trained against the
   earlier 1 µM threshold must be retrained.
-- **One timepoint, no kinetics.** `assay_time` is the mean of the reported DC50/Dmax hours and
+- **The five tasks are not independent.** `activity` is a thresholded function of `dmax` and
+  `pdc50`, and `dmax_bin`/`pdc50_bin` are its two halves. Scoring several of them and adding
+  the results multiply-counts one signal — which is why the shipped REINVENT configuration
+  carries the three classification tasks at weight 0: recorded, not steering.
+- **One timepoint, no kinetics.** `time` is the mean of the reported DC50/Dmax hours and
   defaults to 24 h when absent.
-- **Accuracy ceiling.** In 5×5 scaffold-grouped cross-validation the surrogate benchmark
-  reaches R² ≈ 0.42 (Dmax), R² ≈ 0.55 (pDC50) and ROC-AUC ≈ 0.87 (activity). That is enough to
-  rank PROTACs within a series; it does not replace a dose–response curve, and accuracy on
-  unseen chemotypes is markedly lower than those numbers suggest.
-- **Uncertainty is a hint, not a gate.** `std` widens outside the training domain, but nothing
-  checks the applicability domain for you, and the conformal `lower`/`upper` bounds exist only
-  for an ensemble that has been through `calibrate()`. The provided models are calibrated.
-- **These are not the paper's models.** They are trained on an extended curation (~8.4k
-  measurements) that is not yet published and not peer-reviewed. The results in the paper come
-  from the legacy pipeline below.
-- **Censored measurements are taken at face value.** During training, `DC50 > 10 µM` is read as 10 µM: the
-  operator columns are ignored, and repeated measurements are not de-duplicated.
+- **Accuracy ceiling.** Over 5×5 **warhead-scaffold-grouped** cross-validation the published
+  members reach:
+
+  | Task | Metric | Mean ± SD over 25 folds |
+  |---|---|---|
+  | `dmax` | R² | 0.284 ± 0.119 |
+  | `pdc50` | R² | 0.327 ± 0.090 |
+  | `activity` | ROC-AUC | 0.785 ± 0.049 |
+  | `dmax_bin` | ROC-AUC | 0.746 ± 0.054 |
+  | `pdc50_bin` | ROC-AUC | 0.797 ± 0.044 |
+
+  These are **lower than earlier reported figures, and more honest**: grouping folds by
+  warhead scaffold stops a series from straddling the split, and censored measurements are
+  now dropped rather than read at face value. Both make the task harder and the estimate
+  less optimistic. This is enough to rank PROTACs within a series; it does not replace a
+  dose–response curve.
+- **Uncertainty is a hint, not a gate.** `std` is the spread across ensemble members, and it
+  widens away from the training domain — but members can agree on a wrong answer, and
+  nothing checks the applicability domain for you. It is a diagnostic, not a calibrated
+  error bar.
+- **These are not the paper's models.** They are trained on an extended curation that is not
+  yet published and not peer-reviewed. The results in the paper come from the legacy
+  pipeline below.
+- **Censored measurements are dropped, not reinterpreted.** The default `exact` measurement
+  policy discards inequalities, approximations and nondegenerate ranges instead of reading
+  `DC50 > 10 µM` as 10 µM; endpoints recorded at different times become separate rows, so
+  `activity` cannot combine two timepoints into a false positive. Repeated measurements are
+  still not de-duplicated. `--measurement-policy legacy` restores the old face-value
+  behaviour, for reproducing historical runs only.
 
 ## Dataset
 
@@ -158,7 +227,7 @@ a model (`model=`, a file stem under `configs/model/`); any leaf can be overridd
 tack train model=xgboost data=fp task=dmax group=scaffold    # one 5×5 CV experiment
 tack collect --predictions-dir ./predictions                 # merge per-fold prediction CSVs
 tack evaluate --predictions-dir ./predictions --output-dir ./evaluation
-python scripts/ensemble_comparison.py --task dmax --prediction_dir ./predictions --output_dir ./ensemble_results
+python scripts/ensembles/ensemble_comparison.py --task dmax --prediction_dir ./predictions --output_dir ./ensemble_results
 ```
 
 `tack evaluate` ranks methods per task with [`autorank`](https://github.com/sherbold/autorank)
@@ -188,18 +257,32 @@ For the PROTAC-STAN baseline, see [`protac_stan/README.md`](protac_stan/README.m
 ```
 TACK/
 ├── tackai/
-│   ├── fusion/          # fast surrogates: design matrix, context encoder, ensembles
+│   ├── fast/            # the default surrogates: TACKPredictor, data, estimators, evaluation
+│   ├── serve/           # `tack serve` — the HTTP inference server
 │   ├── data/            # legacy datamodule, tasks, embeddings
 │   ├── models/          # MLP / BERT / multi-embedding backbones
 │   ├── training/        # cross-validation, splitting, persistence
 │   ├── evaluation/      # discovery, ranking, reports
-│   └── cli.py           # tack train / predict / collect / evaluate
+│   └── cli.py           # tack serve / train / predict / collect / evaluate
 ├── tack_dataset/        # dataset curation (scraping, dedup, clustering)
 ├── configs/             # Hydra configs for the legacy pipeline
-├── notebooks/           # tutorials and the fusion experiment record
+├── reinvent/            # REINVENT4 scoring component and client for `tack serve`
+├── notebooks/           # tutorials and the experiment record
 ├── protac_stan/         # PROTAC-STAN baseline
-├── scripts/             # ensemble selection and legacy helpers
+├── scripts/             # fast/ (model selection), ensembles/, embeddings/, legacy helpers
 └── test/                # pytest suite
+```
+
+**Training a new surrogate.** `scripts/fast/train.py` compares a random forest, XGBoost and
+a Gaussian process per task over warhead-scaffold 5×5 cross-validation, ranks them with
+[`autorank`](https://github.com/sherbold/autorank), then fits, calibrates and publishes the
+winner's Caruana ensemble. Where the estimators are statistically indistinguishable it
+prefers XGBoost, as the cheapest to score.
+
+```bash
+python scripts/fast/train.py --task dmax --output-dir outputs/fast_selection
+sbatch scripts/fast/train.slurm              # all five tasks as one array
+bash scripts/fast/train.slurm --push         # publish, from a node with network
 ```
 
 To run the full test suite, install the dev dependencies and run:
