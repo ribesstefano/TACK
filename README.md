@@ -11,7 +11,7 @@
   <a href="https://huggingface.co/datasets/ailab-bio/TACK"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20HuggingFace-Dataset-yellow" alt="Dataset"></a>
   <a href="https://huggingface.co/ailab-bio/TACK-Fast-Ensemble"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20HuggingFace-Models-red" alt="Models"></a>
   <a href="https://zenodo.org/records/15691822"><img src="https://img.shields.io/badge/Extras-Zenodo-green" alt="Extras"></a>
-  <a href="https://ribesstefano.github.io/TACK/"><img src="https://img.shields.io/badge/Docs-mkdocs-informational" alt="Docs"></a>
+  <a href="https://ribesstefano.github.io/publication/2026-05-19-TACK"><img src="https://img.shields.io/badge/Docs-mkdocs-informational" alt="Docs"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow" alt="License"></a>
   <!-- Add Colab banner -->
   <a href="https://colab.research.google.com/github/ribesstefano/TACK/blob/main/notebooks/fast_TACK_models_tutorial.ipynb"><img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab"></a>
